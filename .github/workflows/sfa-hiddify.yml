@@ -1,0 +1,266 @@
+name: Build SFA (Hiddify)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve Hiddify sing-box revision
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          semver="${INPUT_VERSION#v}"
+          tag="v${semver}"
+          sing_box_rev="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/hiddify/hiddify-core/contents/hiddify-sing-box?ref=${tag}" \
+            | jq -er '.sha')"
+          {
+            echo "semver=${semver}"
+            echo "tag=${tag}"
+            echo "sing_box_rev=${sing_box_rev}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout hiddify-sing-box
+        uses: actions/checkout@v7
+        with:
+          repository: hiddify/hiddify-sing-box
+          ref: ${{ steps.resolve.outputs.sing_box_rev }}
+          path: hiddify-sing-box
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Resolve matching SFA revision
+        id: sfa
+        working-directory: hiddify-sing-box
+        run: |
+          git remote add upstream https://github.com/SagerNet/sing-box.git
+          git fetch --no-tags upstream testing stable
+          base_testing="$(git merge-base HEAD upstream/testing)"
+          base_stable="$(git merge-base HEAD upstream/stable)"
+          if git merge-base --is-ancestor "$base_stable" "$base_testing"; then
+            merge_base="$base_testing"
+          else
+            merge_base="$base_stable"
+          fi
+          sfa_rev="$(git rev-parse "${merge_base}:clients/android")"
+          echo "sfa_rev=${sfa_rev}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sing-box-for-android
+        uses: actions/checkout@v7
+        with:
+          repository: SagerNet/sing-box-for-android
+          ref: ${{ steps.sfa.outputs.sfa_rev }}
+          path: sing-box-for-android
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
+        run: |
+          gradle_file="sing-box-for-android/app/build.gradle.kts"
+          if [ ! -f "$gradle_file" ]; then
+            gradle_file="sing-box-for-android/app/build.gradle"
+          fi
+          ndk_ver="$(sed -n -E 's/.*ndkVersion[[:space:]]*=?[[:space:]]*"([^"]+)".*/\1/p' "$gradle_file" | head -n 1)"
+          ndk_ver="${ndk_ver:-28.0.13004108}"
+          (yes || true) | sdkmanager --install "ndk;${ndk_ver}" >/dev/null
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ndk_ver}" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: hiddify-sing-box/go.mod
+          cache-dependency-path: hiddify-sing-box/go.sum
+          check-latest: true
+
+      - name: Build libbox.aar (android/arm64)
+        working-directory: hiddify-sing-box
+        env:
+          CGO_LDFLAGS_ALLOW: '-l:libcronet\.a'
+          SEMVER: ${{ steps.resolve.outputs.semver }}
+        run: |
+          # Hiddify v6.0.0 pinned a tailscale commit with a byte-vs-uint32 initiation type mismatch
+          if grep -qF 'b[0] == device.MessageInitiationType' replace/tailscale/wgengine/magicsock/magicsock.go 2>/dev/null; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("replace/tailscale/wgengine/magicsock/magicsock.go")
+          p.write_text(p.read_text().replace("b[0] == device.MessageInitiationType", "binary.LittleEndian.Uint32(b) == device.DefaultMessageInitiationType"))
+          PY
+          fi
+
+          git tag -f "v${SEMVER}-hiddify"
+          mkdir -p ../sing-box-for-android/app/libs
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          hiddify_tags = [
+              "with_gvisor",
+              "with_grpc",
+              "with_awg",
+              "with_masque",
+              "with_kcp",
+              "with_sudoku",
+              "with_shadowquic",
+              "with_bond",
+              "with_call",
+              "with_xdrive",
+          ]
+
+          build_libbox = Path("cmd/internal/build_libbox/main.go")
+          if build_libbox.is_file():
+              text = build_libbox.read_text()
+              marker = 'notMemcTags = append(notMemcTags, "with_low_memory")'
+              if marker not in text:
+                  raise RuntimeError(f"Expected marker not found in {build_libbox}")
+              tag_args = ", ".join(f'"{t}"' for t in hiddify_tags)
+              addition = f'\n\tsharedTags = append(sharedTags, {tag_args})'
+              build_libbox.write_text(text.replace(marker, marker + addition, 1))
+
+          ffi_json = Path("experimental/libbox/ffi.json")
+          if ffi_json.is_file():
+              data = json.loads(ffi_json.read_text())
+              tags = data.setdefault("build", {}).setdefault("tags", [])
+              for tag in hiddify_tags:
+                  if tag not in tags:
+                      tags.append(tag)
+              ffi_json.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+
+          if [ -f experimental/libbox/ffi.json ]; then
+            kotlin_ver="$(sed -n -E 's/.*org\.jetbrains\.kotlin\.android"\)?[[:space:]]+version[[:space:]]+"([^"]+)".*/\1/p' ../sing-box-for-android/build.gradle.kts 2>/dev/null | head -n 1)"
+            kotlin_ver="${kotlin_ver:-2.4.10}"
+            curl -fsSL --retry 3 "https://github.com/JetBrains/kotlin/releases/download/v${kotlin_ver}/kotlin-compiler-${kotlin_ver}.zip" -o "$RUNNER_TEMP/kotlin.zip"
+            unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+            rm -f "$RUNNER_TEMP/kotlin.zip"
+            export PATH="$RUNNER_TEMP/kotlinc/bin:$PATH"
+            export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
+            make lib_android TARGET=android/arm64 VERSION="${SEMVER}-hiddify" OUT=../sing-box-for-android/app/libs
+          else
+            make lib_install
+            gopath="$(go env GOPATH)"
+            export PATH="${PATH}:${gopath}/bin"
+            go run ./cmd/internal/build_libbox -target android -platform android/arm64
+          fi
+
+          test -s ../sing-box-for-android/app/libs/libbox.aar
+          if [ ! -s ../sing-box-for-android/app/libs/libbox-legacy.aar ]; then
+            cp ../sing-box-for-android/app/libs/libbox.aar ../sing-box-for-android/app/libs/libbox-legacy.aar
+          fi
+
+      - name: Configure Release Signing
+        env:
+          SIGNING_JKS_B64: ${{ secrets.OPENEUICC_SIGNING_KEY_JKS }}
+          SIGNING_CFG_B64: ${{ secrets.OPENEUICC_SIGNING_CONFIG }}
+        run: |
+          printf '%s\n' "$SIGNING_JKS_B64" | base64 -d > sing-box-for-android/app/release.keystore
+          cat > "$RUNNER_TEMP/WriteSigningProps.java" <<'JAVA'
+          import java.io.ByteArrayInputStream;
+          import java.io.FileOutputStream;
+          import java.util.Base64;
+          import java.util.Properties;
+
+          public class WriteSigningProps {
+            public static void main(String[] args) throws Exception {
+              String b64 = System.getenv("SIGNING_CFG_B64");
+              if (b64 == null || b64.isEmpty()) {
+                throw new IllegalStateException("SIGNING_CFG_B64 is empty");
+              }
+              Properties src = new Properties();
+              src.load(new ByteArrayInputStream(Base64.getMimeDecoder().decode(b64)));
+              String storePassword = src.getProperty("storePassword", "");
+              String keyAlias = src.getProperty("keyAlias", "");
+              String keyPassword = src.getProperty("keyPassword", "");
+              if (storePassword.isEmpty() || keyAlias.isEmpty() || keyPassword.isEmpty()) {
+                throw new IllegalStateException("Missing required signing properties");
+              }
+              Properties out = new Properties();
+              out.setProperty("KEYSTORE_PASS", storePassword);
+              out.setProperty("ALIAS_NAME", keyAlias);
+              out.setProperty("ALIAS_PASS", keyPassword);
+              try (FileOutputStream fos = new FileOutputStream(args[0])) {
+                out.store(fos, null);
+              }
+            }
+          }
+          JAVA
+          java "$RUNNER_TEMP/WriteSigningProps.java" sing-box-for-android/local.properties
+          rm -f "$RUNNER_TEMP/WriteSigningProps.java"
+
+      - name: Build Signed arm64-v8a APK
+        working-directory: sing-box-for-android
+        env:
+          SEMVER: ${{ steps.resolve.outputs.semver }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          semver = os.environ["SEMVER"]
+
+          ver_path = Path("version.properties")
+          ver_lines = []
+          for line in ver_path.read_text().splitlines():
+              if line.startswith("VERSION_NAME="):
+                  orig = line.split("=", 1)[1].strip()
+                  ver_lines.append(f"VERSION_NAME={orig}-hiddify-{semver}")
+              else:
+                  ver_lines.append(line)
+          ver_path.write_text("\n".join(ver_lines) + "\n")
+
+          kts = Path("app/build.gradle.kts")
+          gradle_file = kts if kts.is_file() else Path("app/build.gradle")
+          text = gradle_file.read_text()
+          text = re.sub(r"\bisUniversalApk\s*=\s*true\b", "isUniversalApk = false", text)
+          text = re.sub(r"\buniversalApk\s+true\b", "universalApk false", text)
+          text = text.replace(
+              'include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")',
+              'include("arm64-v8a")',
+          )
+          text = text.replace(
+              'include "armeabi-v7a", "arm64-v8a", "x86", "x86_64"',
+              'include "arm64-v8a"',
+          )
+          gradle_file.write_text(text)
+          PY
+          ./gradlew --no-daemon :app:assembleOtherRelease
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SFA-hiddify-${{ steps.resolve.outputs.semver }}
+          compression-level: 0
+          path: sing-box-for-android/app/build/outputs/apk/other/release/*.apk
+
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: sfa-hiddify-${{ steps.resolve.outputs.semver }}
+          name: sing-box for Android (Hiddify Core ${{ steps.resolve.outputs.semver }})
+          body: |
+            Signed `arm64-v8a` build of [sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) bundled with [hiddify-sing-box](https://github.com/hiddify/hiddify-sing-box) (${{ steps.resolve.outputs.semver }}).
+          files: sing-box-for-android/app/build/outputs/apk/other/release/*.apk
+          fail_on_unmatched_files: true

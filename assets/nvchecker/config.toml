@@ -44,6 +44,11 @@ gitea = "PeterCxy/OpenEUICC"
 host = "gitea.angry.im"
 use_max_tag = true
 
+[sfa-hiddify]
+source = "github"
+github = "hiddify/hiddify-core"
+use_max_tag = true
+
 [stable-diffusion_cpp]
 source = "github"
 github = "leejet/stable-diffusion.cpp"
