@@ -188,6 +188,22 @@ jobs:
                   raise RuntimeError(f"Failed to stub SystemCertificates in {service_go}")
               service_go.write_text(service_text)
 
+          # Break recursive CommandServer -> platformHandler -> WriteMessage promotion loop on LevelMessageWriter
+          platform_handler_go = Path("daemon/h_platform.go")
+          if platform_handler_go.is_file():
+              handler_raw = platform_handler_go.read_text()
+              if "s.handler.(LevelMessageWriter)" in handler_raw:
+                  handler_text, replaced = re.subn(
+                      r"func \(s \*StartedService\) writeToHandler\(level log\.Level, message string\) \{.*?\n\}",
+                      "func (s *StartedService) writeToHandler(level log.Level, message string) {\n\tif s.debug {\n\t\ts.handler.WriteDebugMessage(message)\n\t}\n}",
+                      handler_raw,
+                      count=1,
+                      flags=re.S,
+                  )
+                  if replaced != 1 or "s.handler.(LevelMessageWriter)" in handler_text:
+                      raise RuntimeError(f"Failed to patch {platform_handler_go}")
+                  platform_handler_go.write_text(handler_text)
+
           hiddify_tags = [
               "with_gvisor",
               "with_grpc",
@@ -317,6 +333,27 @@ jobs:
               'include "arm64-v8a"',
           )
           gradle_file.write_text(text)
+
+          # Opt out of Android 16+ predictive back dispatch so NavHost keeps horizontal slide transitions
+          manifest_file = Path("app/src/main/AndroidManifest.xml")
+          manifest_text = manifest_file.read_text()
+          if "android:enableOnBackInvokedCallback" not in manifest_text:
+              manifest_text = re.sub(
+                  r"(<application\b)",
+                  r'\1\n        android:enableOnBackInvokedCallback="false"',
+                  manifest_text,
+                  count=1,
+              )
+              manifest_text = re.sub(
+                  r'(<application\b[^>]*?\btools:targetApi=)"31"',
+                  r'\1"33"',
+                  manifest_text,
+                  count=1,
+                  flags=re.S,
+              )
+          if 'android:enableOnBackInvokedCallback="false"' not in manifest_text:
+              raise RuntimeError(f"Failed to set enableOnBackInvokedCallback in {manifest_file}")
+          manifest_file.write_text(manifest_text)
           PY
           ./gradlew --no-daemon :app:assembleOtherRelease
 
