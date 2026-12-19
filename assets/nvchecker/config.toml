@@ -47,7 +47,7 @@ use_max_tag = true
 [sfa-hiddify]
 source = "github"
 github = "hiddify/hiddify-core"
-use_max_tag = true
+use_latest_release = true
 
 [stable-diffusion_cpp]
 source = "github"

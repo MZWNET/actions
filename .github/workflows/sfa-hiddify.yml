@@ -234,6 +234,26 @@ jobs:
               for tag in hiddify_tags:
                   if tag not in tags:
                       tags.append(tag)
+              # Hiddify exports Go-only helpers that sing-ffi cannot bind
+              excludes = data.setdefault("exclude", [])
+              hiddify_exports = [
+                  "BaseContext",
+                  "CheckConfigOptions",
+                  "FromContext",
+                  "OOMKillerOptions",
+                  "OOMRecorderOptionsFor",
+                  "SetMemoryLimit",
+                  "WrapPlatformInterface",
+              ]
+              libbox_dir = ffi_json.parent
+              for go_file in [libbox_dir / "export.go", *sorted(libbox_dir.glob("h_*.go"))]:
+                  if go_file.is_file() and not go_file.name.endswith("_test.go"):
+                      hiddify_exports.extend(re.findall(r"^func\s+([A-Z][A-Za-z0-9_]*)\s*\(", go_file.read_text(), re.M))
+              for symbol in hiddify_exports:
+                  if symbol not in excludes:
+                      excludes.append(symbol)
+              # Skip android-legacy; this workflow only builds minSdk 24 otherRelease
+              data["platforms"] = [p for p in data.get("platforms", []) if p.get("id") != "android-legacy"]
               ffi_json.write_text(json.dumps(data, indent=2) + "\n")
           PY
 
