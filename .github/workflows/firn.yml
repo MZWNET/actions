@@ -157,8 +157,8 @@ jobs:
 
           # This repository is public, and cf truncates >40-char binding values with "...", which breaks GitHub Actions exact-string secret masking
           sed -E \
-            -e 's|(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev|(***)|g' \
-            -e 's|(env\.(PUBLIC_BASE_URL|OWNERS_JSON|LIBSQL_URL))[[:space:]]+\(".*"\)|\1 ("***")|g' \
+            -e 's#(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev#(***)#g' \
+            -e 's#(env\.(PUBLIC_BASE_URL|OWNERS_JSON|LIBSQL_URL))[[:space:]]+\(".*"\)#\1 ("***")#g' \
             deploy.log
 
           if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
