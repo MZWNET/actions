@@ -150,7 +150,8 @@ jobs:
           ' > "$SECRETS_FILE"
 
           set +e
-          NO_COLOR=1 pnpm exec cf deploy --secrets-file "$SECRETS_FILE" > deploy.log 2>&1
+          # cloudflare.config.ts emits LIBSQL_URL in vars before --secrets-file overrides it back to secret_text, tripping cf's pre-upload conflict check
+          NO_COLOR=1 pnpm exec cf deploy --force --secrets-file "$SECRETS_FILE" > deploy.log 2>&1
           DEPLOY_EXIT_CODE=$?
           rm -f "$SECRETS_FILE"
           set -e
