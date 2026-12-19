@@ -77,7 +77,7 @@ jobs:
               "nchat-",
               "openeuicc-",
               "sd-",
-              "sfa-hiddify-",
+              "sfa-",
               "whisper_cpp-",
             ];
             const KEEP_COUNT_MATCHED = 5;

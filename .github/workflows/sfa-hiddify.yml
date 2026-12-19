@@ -318,6 +318,7 @@ jobs:
           rm -f "$RUNNER_TEMP/WriteSigningProps.java"
 
       - name: Build Signed arm64-v8a APK
+        id: apk
         working-directory: sing-box-for-android
         env:
           SEMVER: ${{ steps.resolve.outputs.semver }}
@@ -330,14 +331,22 @@ jobs:
           semver = os.environ["SEMVER"]
 
           ver_path = Path("version.properties")
+          sfa_version = ""
+          app_version = ""
           ver_lines = []
           for line in ver_path.read_text().splitlines():
               if line.startswith("VERSION_NAME="):
-                  orig = line.split("=", 1)[1].strip()
-                  ver_lines.append(f"VERSION_NAME={orig}-hiddify-{semver}")
+                  sfa_version = line.split("=", 1)[1].strip().removeprefix("v")
+                  app_version = f"{sfa_version}-hiddify-{semver}"
+                  ver_lines.append(f"VERSION_NAME={app_version}")
               else:
                   ver_lines.append(line)
+          if not sfa_version:
+              raise RuntimeError(f"VERSION_NAME not found in {ver_path}")
           ver_path.write_text("\n".join(ver_lines) + "\n")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as github_output:
+              github_output.write(f"sfa_version={sfa_version}\napp_version={app_version}\n")
 
           kts = Path("app/build.gradle.kts")
           gradle_file = kts if kts.is_file() else Path("app/build.gradle")
@@ -380,16 +389,16 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: SFA-hiddify-${{ steps.resolve.outputs.semver }}
+          name: SFA-v${{ steps.apk.outputs.app_version }}
           compression-level: 0
           path: sing-box-for-android/app/build/outputs/apk/other/release/*.apk
 
       - name: Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: sfa-hiddify-${{ steps.resolve.outputs.semver }}
-          name: sing-box for Android (Hiddify Core ${{ steps.resolve.outputs.semver }})
+          tag_name: sfa-v${{ steps.apk.outputs.app_version }}
+          name: sing-box for Android (v${{ steps.apk.outputs.app_version }})
           body: |
-            Signed `arm64-v8a` build of [sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) bundled with [hiddify-sing-box](https://github.com/hiddify/hiddify-sing-box) (${{ steps.resolve.outputs.semver }}).
+            Signed `arm64-v8a` build of [sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) (${{ steps.apk.outputs.sfa_version }}) bundled with [hiddify-sing-box](https://github.com/hiddify/hiddify-sing-box) (${{ steps.resolve.outputs.semver }}).
           files: sing-box-for-android/app/build/outputs/apk/other/release/*.apk
           fail_on_unmatched_files: true

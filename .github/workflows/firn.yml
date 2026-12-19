@@ -7,6 +7,7 @@ on:
         description: "Release version"
         required: true
         type: string
+        default: main
 
 permissions:
   contents: read
@@ -20,22 +21,28 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      # Repository secrets and variables are shared by every workflow here, and
-      # cloud-mail.yml already claims the unprefixed NAME / CUSTOM_DOMAIN names,
-      # hence the FIRN_ prefix.
-      NAME: ${{ secrets.FIRN_NAME || vars.FIRN_NAME || 'firn' }}
-      CUSTOM_DOMAIN: ${{ secrets.FIRN_CUSTOM_DOMAIN || vars.FIRN_CUSTOM_DOMAIN }}
-      # Also used as the OIDC audience, so it must match the URL the cache is
-      # actually reachable at.
-      PUBLIC_BASE_URL: ${{ secrets.FIRN_PUBLIC_BASE_URL || vars.FIRN_PUBLIC_BASE_URL }}
-      OWNERS_JSON: ${{ secrets.FIRN_OWNERS_JSON || vars.FIRN_OWNERS_JSON }}
-      GC_PR_TTL_DAYS: ${{ secrets.FIRN_GC_PR_TTL_DAYS || vars.FIRN_GC_PR_TTL_DAYS || '5' }}
-      GC_MAIN_LRU_DAYS: ${{ secrets.FIRN_GC_MAIN_LRU_DAYS || vars.FIRN_GC_MAIN_LRU_DAYS || '5' }}
-      # Cap GC at 25 GHCR subrequests so Hrana HTTP queries stay under Workers Free's 50-subrequest limit
-      GC_MAX_SUBREQUESTS: ${{ secrets.FIRN_GC_MAX_SUBREQUESTS || vars.FIRN_GC_MAX_SUBREQUESTS || '25' }}
-      GITHUB_APP_ID: ${{ secrets.FIRN_GITHUB_APP_ID || vars.FIRN_GITHUB_APP_ID }}
+      # cf CLI reads CF_SEND_TELEMETRY instead of wrangler telemetry config
+      CF_SEND_TELEMETRY: "false"
+      # Repository secrets and variables are shared by every workflow here, and cloud-mail.yml already claims the unprefixed NAME / CUSTOM_DOMAIN names, hence the FIRN_ prefix
+      FIRN_WORKER_NAME: ${{ secrets.FIRN_WORKER_NAME || vars.FIRN_WORKER_NAME || secrets.FIRN_NAME || vars.FIRN_NAME || 'firn' }}
+      FIRN_CUSTOM_DOMAIN: ${{ secrets.FIRN_CUSTOM_DOMAIN || vars.FIRN_CUSTOM_DOMAIN }}
+      # Also used as the OIDC audience, so it must match the URL the cache is actually reachable at
+      FIRN_PUBLIC_BASE_URL: ${{ secrets.FIRN_PUBLIC_BASE_URL || vars.FIRN_PUBLIC_BASE_URL }}
+      FIRN_OWNERS_JSON: ${{ secrets.FIRN_OWNERS_JSON || vars.FIRN_OWNERS_JSON }}
+      FIRN_GC_PR_TTL_DAYS: ${{ secrets.FIRN_GC_PR_TTL_DAYS || vars.FIRN_GC_PR_TTL_DAYS || '5' }}
+      FIRN_GC_MAIN_LRU_DAYS: ${{ secrets.FIRN_GC_MAIN_LRU_DAYS || vars.FIRN_GC_MAIN_LRU_DAYS || '5' }}
+      FIRN_GC_MAX_SUBREQUESTS: ${{ secrets.FIRN_GC_MAX_SUBREQUESTS || vars.FIRN_GC_MAX_SUBREQUESTS }}
+      FIRN_GC_CRON: ${{ secrets.FIRN_GC_CRON || vars.FIRN_GC_CRON }}
+      # Keep touch throttle + edge TTL (2d + 1d) under the 5d main LRU
+      FIRN_TOUCH_THROTTLE_SECONDS: ${{ secrets.FIRN_TOUCH_THROTTLE_SECONDS || vars.FIRN_TOUCH_THROTTLE_SECONDS || '172800' }}
+      FIRN_MAIN_NARINFO_MAX_AGE: ${{ secrets.FIRN_MAIN_NARINFO_MAX_AGE || vars.FIRN_MAIN_NARINFO_MAX_AGE || '86400' }}
+      FIRN_GITHUB_APP_ID: ${{ secrets.FIRN_GITHUB_APP_ID || vars.FIRN_GITHUB_APP_ID }}
+      FIRN_D1_DATABASE_ID: ${{ secrets.FIRN_D1_DATABASE_ID || vars.FIRN_D1_DATABASE_ID }}
+      FIRN_D1_DATABASE_NAME: ${{ secrets.FIRN_D1_DATABASE_NAME || vars.FIRN_D1_DATABASE_NAME }}
+      FIRN_LIBSQL_URL: ${{ secrets.FIRN_LIBSQL_URL || vars.FIRN_LIBSQL_URL }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || vars.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      # Supplied alongside FIRN_LIBSQL_URL for firn migrate and uploaded via --secrets-file so LIBSQL_URL stays a secret_text binding instead of plaintext vars
       LIBSQL_URL: ${{ secrets.FIRN_LIBSQL_URL || vars.FIRN_LIBSQL_URL }}
       LIBSQL_AUTH_TOKEN: ${{ secrets.FIRN_LIBSQL_AUTH_TOKEN || vars.FIRN_LIBSQL_AUTH_TOKEN }}
       MAIN_SIGNING_KEY: ${{ secrets.FIRN_MAIN_SIGNING_KEY || vars.FIRN_MAIN_SIGNING_KEY }}
@@ -49,21 +56,48 @@ jobs:
     steps:
       - name: Check Credentials
         run: |
-          for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID LIBSQL_URL LIBSQL_AUTH_TOKEN PUBLIC_BASE_URL MAIN_SIGNING_KEY PR_SIGNING_KEY; do
+          for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID FIRN_PUBLIC_BASE_URL FIRN_OWNERS_JSON MAIN_SIGNING_KEY PR_SIGNING_KEY; do
             if [ -z "${!var}" ]; then
               echo "::error::$var cannot be empty."
               exit 1
             fi
           done
 
-          if ! grep -qE '^https://[^/[:space:]]+$' <<< "$PUBLIC_BASE_URL"; then
-            echo "::error::PUBLIC_BASE_URL must be an https:// URL without a path (e.g. https://cache.example.com)."
+          if [ -n "$FIRN_LIBSQL_URL" ] && { [ -n "$FIRN_D1_DATABASE_ID" ] || [ -n "$FIRN_D1_DATABASE_NAME" ]; }; then
+            echo "::error::Configure either FIRN_LIBSQL_URL or FIRN_D1_DATABASE_ID / FIRN_D1_DATABASE_NAME, not both."
             exit 1
           fi
 
-          if [ -n "$OWNERS_JSON" ] && ! jq -e 'type == "array"' <<< "$OWNERS_JSON" > /dev/null 2>&1; then
-            echo "::error::OWNERS_JSON must be a JSON array (see OWNERS_JSON in https://github.com/so1ve/firn#manual-deploy)."
+          if [ -z "$FIRN_LIBSQL_URL" ] && [ -z "$FIRN_D1_DATABASE_ID" ]; then
+            echo "::error::Set either FIRN_LIBSQL_URL or FIRN_D1_DATABASE_ID."
             exit 1
+          fi
+
+          if ! grep -qE '^https://[^/[:space:]]+$' <<< "$FIRN_PUBLIC_BASE_URL"; then
+            echo "::error::FIRN_PUBLIC_BASE_URL must be an https:// URL without a path (e.g. https://cache.example.com)."
+            exit 1
+          fi
+
+          if ! jq -e 'type == "array" and length > 0' <<< "$FIRN_OWNERS_JSON" > /dev/null 2>&1; then
+            echo "::error::FIRN_OWNERS_JSON must be a non-empty JSON array (see OWNERS_JSON in https://github.com/so1ve/firn#local-cli-deploy-envlocal)."
+            exit 1
+          fi
+
+          if [ -n "$FIRN_CUSTOM_DOMAIN" ]; then
+            IFS=',' read -ra domains <<< "$FIRN_CUSTOM_DOMAIN"
+            for raw_domain in "${domains[@]}"; do
+              domain="${raw_domain#"${raw_domain%%[![:space:]]*}"}"
+              domain="${domain%"${domain##*[![:space:]]}"}"
+              [ -z "$domain" ] && continue
+              if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$domain"; then
+                echo "::error::FIRN_CUSTOM_DOMAIN entries must be bare hostnames (e.g. cache.example.com)."
+                exit 1
+              fi
+              # Masked explicitly because the value can also come from vars and cf logs custom domains
+              echo "::add-mask::$domain"
+            done
+          else
+            echo "::warning::FIRN_CUSTOM_DOMAIN is not set, falling back to the workers.dev URL; make sure FIRN_PUBLIC_BASE_URL points at it."
           fi
 
       - name: Checkout
@@ -71,88 +105,6 @@ jobs:
         with:
           repository: so1ve/firn
           ref: ${{ inputs.version }}
-
-      # Keep touch throttle + edge TTL (2d + 1d) under the 5d main LRU and raise SQL_BIND_CHUNK so 2000-hash upload plans fit under Workers Free's 50-subrequest cap
-      - name: Configure Turso and Cache Windows
-        run: |
-          sed -i 's/^export const TOUCH_THROTTLE_SECONDS = 86_400;$/export const TOUCH_THROTTLE_SECONDS = 172_800;/' src/server/db.ts
-          grep -qF 'export const TOUCH_THROTTLE_SECONDS = 172_800;' src/server/db.ts
-
-          sed -i 's/^const SQL_BIND_CHUNK = 80;$/const SQL_BIND_CHUNK = 500;/' src/server/db.ts
-          grep -qF 'const SQL_BIND_CHUNK = 500;' src/server/db.ts
-
-          sed -i 's/^const MAIN_NARINFO_MAX_AGE = 3600;$/const MAIN_NARINFO_MAX_AGE = 86_400;/' src/server/routes/cache.ts
-          grep -qF 'const MAIN_NARINFO_MAX_AGE = 86_400;' src/server/routes/cache.ts
-
-          # Upstream web.ts drops caches.default, waitUntil, and scheduled GC; keep DB in CloudflareWorkerEnv so cloudflare.test.ts keeps typechecking
-          cat <<'EOF' > src/entry/cloudflare.ts
-          import { createApp } from "../server/app.ts";
-          import type { ServerRuntimeEnv } from "../server/config.ts";
-          import { loadConfig } from "../server/config.ts";
-          import type { SqlDatabase } from "../server/db.ts";
-          import { d1Adapter } from "../server/db.ts";
-          import { openLibsql } from "../server/db/libsql.ts";
-          import { SCHEDULED_MAINTENANCE_INTERVAL_SECONDS, runGc } from "../server/gc.ts";
-
-          export interface CloudflareWorkerEnv extends ServerRuntimeEnv {
-            DB: D1Database;
-            LIBSQL_URL?: string;
-            LIBSQL_AUTH_TOKEN?: string;
-          }
-
-          function openDatabase(env: CloudflareWorkerEnv): {
-            db: SqlDatabase;
-            readDb: SqlDatabase;
-          } {
-            const libsqlUrl = env.LIBSQL_URL?.trim();
-            if (libsqlUrl) {
-              const db = openLibsql(
-                libsqlUrl,
-                env.LIBSQL_AUTH_TOKEN?.trim(),
-                globalThis.fetch,
-              );
-
-              return { db, readDb: db };
-            }
-
-            return {
-              db: d1Adapter(env.DB),
-              readDb: d1Adapter(
-                typeof env.DB.withSession === "function"
-                  ? env.DB.withSession("first-unconstrained")
-                  : env.DB,
-              ),
-            };
-          }
-
-          const app = createApp<CloudflareWorkerEnv>(async (c) => ({
-            ...openDatabase(c.env),
-            edgeCache: caches.default,
-            config: await loadConfig(c.env, { defaultMaxGcSubrequests: 25 }),
-            waitUntil: (promise) => {
-              c.executionCtx.waitUntil(promise);
-            },
-          }));
-
-          export default {
-            fetch: (request: Request, env: CloudflareWorkerEnv, ctx: ExecutionContext) =>
-              app.fetch(request, env, ctx),
-
-            scheduled(
-              _controller: ScheduledController,
-              env: CloudflareWorkerEnv,
-              ctx: ExecutionContext,
-            ): void {
-              ctx.waitUntil(
-                loadConfig(env, { defaultMaxGcSubrequests: 25 }).then((config) =>
-                  runGc(openDatabase(env).db, config, false, {
-                    maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
-                  }),
-                ),
-              );
-            },
-          } satisfies ExportedHandler<CloudflareWorkerEnv>;
-          EOF
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
@@ -165,102 +117,60 @@ jobs:
 
       - name: Install Deps
         env:
-          # nvchecker fires before pnpm's default one-day release age would let the new version in.
+          # nvchecker fires before pnpm's default one-day release age would let the new version in
           PNPM_CONFIG_MINIMUM_RELEASE_AGE: 0
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm run typecheck
-
-      - name: Disable Wrangler Telemetry
-        run: pnpm wrangler telemetry disable
-
-      # Upstream's wrangler.jsonc currently carries no comments, so plain jq
-      # can take over without a JSONC pass.
-      - name: Setup Wrangler Config
-        run: |
-          CONFIG_FILE="wrangler-action.json"
-
-          if [ -n "$CUSTOM_DOMAIN" ]; then
-            if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$CUSTOM_DOMAIN"; then
-              echo "::error::CUSTOM_DOMAIN must be a bare hostname (e.g. cache.example.com)."
-              exit 1
-            fi
-            # Masked here rather than relying on the secret being a secret: it is
-            # also readable from vars, and wrangler echoes routes on deploy.
-            echo "::add-mask::$CUSTOM_DOMAIN"
-          else
-            echo "::warning::CUSTOM_DOMAIN is not set, falling back to the workers.dev URL; make sure PUBLIC_BASE_URL points at it."
-          fi
-
-          jq \
-            --arg name "$NAME" \
-            --arg domain "$CUSTOM_DOMAIN" \
-            --arg base_url "$PUBLIC_BASE_URL" \
-            --arg owners "${OWNERS_JSON:-[]}" \
-            --arg gc_pr "$GC_PR_TTL_DAYS" \
-            --arg gc_main "$GC_MAIN_LRU_DAYS" \
-            --arg gc_sub "$GC_MAX_SUBREQUESTS" \
-            --arg app_id "$GITHUB_APP_ID" \
-            '.name = $name
-             | del(."$schema")
-             | del(.d1_databases)
-             | .vars.PUBLIC_BASE_URL = $base_url
-             | .vars.OWNERS_JSON = $owners
-             | if $gc_pr == "" then . else .vars.GC_PR_TTL_DAYS = $gc_pr end
-             | if $gc_main == "" then . else .vars.GC_MAIN_LRU_DAYS = $gc_main end
-             | if $gc_sub == "" then . else .vars.GC_MAX_SUBREQUESTS = $gc_sub end
-             | if $app_id == "" then . else .vars.GITHUB_APP_ID = $app_id end
-             | if $domain == "" then .workers_dev = true
-               else .routes = [{ pattern: $domain, custom_domain: true }] end' \
-            wrangler.jsonc > "$CONFIG_FILE"
-
       - name: Apply Migrations
-        run: node src/cli/index.ts migrate
-
-      # Wrangler secrets survive redeploys, so only the ones this workflow is
-      # given are (re)uploaded; anything managed by hand in the dashboard is
-      # left alone.
-      - name: Upload Secrets
         run: |
-          upload_secret() {
-            if [ -n "${!1}" ]; then
-              echo "${!1}" | pnpm wrangler secret put "$1" -c wrangler-action.json
-            else
-              echo "::warning::$1 is not set, skipping."
-            fi
-          }
-
-          upload_secret LIBSQL_URL
-          upload_secret LIBSQL_AUTH_TOKEN
-          upload_secret MAIN_SIGNING_KEY
-          upload_secret PR_SIGNING_KEY
-          upload_secret GITHUB_PACKAGES_TOKEN
-          upload_secret GITHUB_APP_PRIVATE_KEY
-          upload_secret GITHUB_WEBHOOK_SECRET
-          upload_secret MANUAL_TOKENS_JSON
-          upload_secret ADMIN_TOKEN
+          if [ -n "$FIRN_LIBSQL_URL" ]; then
+            node src/cli/index.ts migrate
+          else
+            pnpm exec cf d1 migrations apply "$FIRN_D1_DATABASE_ID"
+          fi
 
       - name: Deploy
         id: deploy
         run: |
+          SECRETS_FILE="$RUNNER_TEMP/firn-secrets.json"
+          OPTIONAL_SECRETS=(GITHUB_PACKAGES_TOKEN GITHUB_APP_PRIVATE_KEY GITHUB_WEBHOOK_SECRET MANUAL_TOKENS_JSON ADMIN_TOKEN)
+          if [ -n "$FIRN_LIBSQL_URL" ]; then
+            OPTIONAL_SECRETS=(LIBSQL_AUTH_TOKEN "${OPTIONAL_SECRETS[@]}")
+          fi
+
+          for secret in "${OPTIONAL_SECRETS[@]}"; do
+            if [ -z "${!secret}" ]; then
+              echo "::warning::$secret is not set, skipping."
+            fi
+          done
+
+          jq -n '
+            ["LIBSQL_URL", "LIBSQL_AUTH_TOKEN", "MAIN_SIGNING_KEY", "PR_SIGNING_KEY", "GITHUB_PACKAGES_TOKEN", "GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "MANUAL_TOKENS_JSON", "ADMIN_TOKEN"]
+            | reduce .[] as $k ({}; if (env[$k] // "") != "" then . + {($k): env[$k]} else . end)
+          ' > "$SECRETS_FILE"
+
           set +e
-          pnpm wrangler deploy -c wrangler-action.json > deploy.log 2>&1
+          NO_COLOR=1 pnpm exec cf deploy --secrets-file "$SECRETS_FILE" > deploy.log 2>&1
           DEPLOY_EXIT_CODE=$?
+          rm -f "$SECRETS_FILE"
           set -e
 
-          # The workers.dev URL identifies a private instance, so redact it
-          # before the log reaches the (public) run output.
-          sed -E 's|https://[A-Za-z0-9.-]+\.workers\.dev|(***)|g' deploy.log
+          # This repository is public, and cf truncates >40-char binding values with "...", which breaks GitHub Actions exact-string secret masking
+          sed -E \
+            -e 's|(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev|(***)|g' \
+            -e 's|(env\.(PUBLIC_BASE_URL|OWNERS_JSON|LIBSQL_URL))[[:space:]]+\(".*"\)|\1 ("***")|g' \
+            deploy.log
 
           if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
-            echo "::error::wrangler deploy failed"
+            echo "::error::cf deploy failed"
             exit 1
           fi
 
-          WORKER_URL=$(grep -o "https://[A-Za-z0-9.-]*\.workers\.dev" deploy.log | head -n 1 || true)
+          WORKER_HOST=$(grep -oE '[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev' deploy.log | head -n 1 || true)
+          WORKER_URL="${WORKER_HOST:+https://$WORKER_HOST}"
 
-          if [ -n "$WORKER_URL" ]; then
+          if [ -n "$WORKER_HOST" ]; then
+            echo "::add-mask::$WORKER_HOST"
             echo "::add-mask::$WORKER_URL"
           fi
 
