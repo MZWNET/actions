@@ -1,0 +1,495 @@
+name: Deploy LiteKeep to Cloudflare Workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Commit or ref to deploy"
+        required: true
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: litekeep-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || vars.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      # Repository secrets and variables are shared by every workflow here, hence the LITEKEEP_ prefix
+      NAME: ${{ secrets.LITEKEEP_NAME || vars.LITEKEEP_NAME || 'litekeep' }}
+      CUSTOM_DOMAIN: ${{ secrets.LITEKEEP_CUSTOM_DOMAIN || vars.LITEKEEP_CUSTOM_DOMAIN }}
+      PUBLIC_URL: ${{ secrets.LITEKEEP_PUBLIC_URL || vars.LITEKEEP_PUBLIC_URL }}
+      API_URL: ${{ secrets.LITEKEEP_API_URL || vars.LITEKEEP_API_URL }}
+      BETTER_AUTH_SECRET: ${{ secrets.LITEKEEP_BETTER_AUTH_SECRET || vars.LITEKEEP_BETTER_AUTH_SECRET }}
+      D1_DATABASE_ID: ${{ secrets.LITEKEEP_D1_DATABASE_ID || vars.LITEKEEP_D1_DATABASE_ID }}
+      D1_DATABASE_NAME: ${{ secrets.LITEKEEP_D1_DATABASE_NAME || vars.LITEKEEP_D1_DATABASE_NAME }}
+      R2_BUCKET_NAME: ${{ secrets.LITEKEEP_R2_BUCKET_NAME || vars.LITEKEEP_R2_BUCKET_NAME }}
+      QUEUE_NAME: ${{ secrets.LITEKEEP_QUEUE_NAME || vars.LITEKEEP_QUEUE_NAME }}
+      VECTORIZE_INDEX: ${{ secrets.LITEKEEP_VECTORIZE_INDEX || vars.LITEKEEP_VECTORIZE_INDEX }}
+      VECTORIZE_DIMENSIONS: ${{ secrets.LITEKEEP_VECTORIZE_DIMENSIONS || vars.LITEKEEP_VECTORIZE_DIMENSIONS || '768' }}
+      # Unbound by default because deployments prefer an external CDP SaaS endpoint over Cloudflare Browser Run's free allowance
+      CF_BROWSER: ${{ secrets.LITEKEEP_CF_BROWSER || vars.LITEKEEP_CF_BROWSER || 'false' }}
+      CF_AI: ${{ secrets.LITEKEEP_CF_AI || vars.LITEKEEP_CF_AI || 'true' }}
+      CF_SEND_EMAIL: ${{ secrets.LITEKEEP_CF_SEND_EMAIL || vars.LITEKEEP_CF_SEND_EMAIL || 'false' }}
+      CRONS: ${{ secrets.LITEKEEP_CRONS || vars.LITEKEEP_CRONS }}
+      BROWSER_WEBSOCKET_URL: ${{ secrets.LITEKEEP_BROWSER_WEBSOCKET_URL || vars.LITEKEEP_BROWSER_WEBSOCKET_URL }}
+      BROWSER_WEB_URL: ${{ secrets.LITEKEEP_BROWSER_WEB_URL || vars.LITEKEEP_BROWSER_WEB_URL }}
+      BROWSER_API_KEY: ${{ secrets.LITEKEEP_BROWSER_API_KEY || vars.LITEKEEP_BROWSER_API_KEY }}
+      BROWSER_HEADERS: ${{ secrets.LITEKEEP_BROWSER_HEADERS || vars.LITEKEEP_BROWSER_HEADERS }}
+      CRAWLER_HEADLESS_BROWSER: ${{ secrets.LITEKEEP_CRAWLER_HEADLESS_BROWSER || vars.LITEKEEP_CRAWLER_HEADLESS_BROWSER }}
+      LIBSQL_URL: ${{ secrets.LITEKEEP_LIBSQL_URL || vars.LITEKEEP_LIBSQL_URL }}
+      LIBSQL_AUTH_TOKEN: ${{ secrets.LITEKEEP_LIBSQL_AUTH_TOKEN || vars.LITEKEEP_LIBSQL_AUTH_TOKEN }}
+      S3_ENDPOINT: ${{ secrets.LITEKEEP_S3_ENDPOINT || vars.LITEKEEP_S3_ENDPOINT }}
+      S3_BUCKET: ${{ secrets.LITEKEEP_S3_BUCKET || vars.LITEKEEP_S3_BUCKET }}
+      S3_REGION: ${{ secrets.LITEKEEP_S3_REGION || vars.LITEKEEP_S3_REGION }}
+      S3_ACCESS_KEY_ID: ${{ secrets.LITEKEEP_S3_ACCESS_KEY_ID || vars.LITEKEEP_S3_ACCESS_KEY_ID }}
+      S3_SECRET_ACCESS_KEY: ${{ secrets.LITEKEEP_S3_SECRET_ACCESS_KEY || vars.LITEKEEP_S3_SECRET_ACCESS_KEY }}
+      S3_SESSION_TOKEN: ${{ secrets.LITEKEEP_S3_SESSION_TOKEN || vars.LITEKEEP_S3_SESSION_TOKEN }}
+      S3_FORCE_PATH_STYLE: ${{ secrets.LITEKEEP_S3_FORCE_PATH_STYLE || vars.LITEKEEP_S3_FORCE_PATH_STYLE }}
+      QUEUE_HTTP_URL: ${{ secrets.LITEKEEP_QUEUE_HTTP_URL || vars.LITEKEEP_QUEUE_HTTP_URL }}
+      QUEUE_AUTH_TOKEN: ${{ secrets.LITEKEEP_QUEUE_AUTH_TOKEN || vars.LITEKEEP_QUEUE_AUTH_TOKEN }}
+      QUEUE_WEBHOOK_SECRET: ${{ secrets.LITEKEEP_QUEUE_WEBHOOK_SECRET || vars.LITEKEEP_QUEUE_WEBHOOK_SECRET }}
+      QUEUE_HEADERS: ${{ secrets.LITEKEEP_QUEUE_HEADERS || vars.LITEKEEP_QUEUE_HEADERS }}
+      QSTASH_URL: ${{ secrets.LITEKEEP_QSTASH_URL || vars.LITEKEEP_QSTASH_URL }}
+      QSTASH_TOKEN: ${{ secrets.LITEKEEP_QSTASH_TOKEN || vars.LITEKEEP_QSTASH_TOKEN }}
+      VECTOR_STORE_URL: ${{ secrets.LITEKEEP_VECTOR_STORE_URL || vars.LITEKEEP_VECTOR_STORE_URL }}
+      VECTOR_STORE_API_KEY: ${{ secrets.LITEKEEP_VECTOR_STORE_API_KEY || vars.LITEKEEP_VECTOR_STORE_API_KEY }}
+      VECTOR_STORE_COLLECTION: ${{ secrets.LITEKEEP_VECTOR_STORE_COLLECTION || vars.LITEKEEP_VECTOR_STORE_COLLECTION }}
+      IMAGES_HTTP_URL: ${{ secrets.LITEKEEP_IMAGES_HTTP_URL || vars.LITEKEEP_IMAGES_HTTP_URL }}
+      IMAGES_AUTH_TOKEN: ${{ secrets.LITEKEEP_IMAGES_AUTH_TOKEN || vars.LITEKEEP_IMAGES_AUTH_TOKEN }}
+      REDIS_REST_URL: ${{ secrets.LITEKEEP_REDIS_REST_URL || vars.LITEKEEP_REDIS_REST_URL }}
+      REDIS_REST_TOKEN: ${{ secrets.LITEKEEP_REDIS_REST_TOKEN || vars.LITEKEEP_REDIS_REST_TOKEN }}
+      DISABLE_SIGNUPS: ${{ secrets.LITEKEEP_DISABLE_SIGNUPS || vars.LITEKEEP_DISABLE_SIGNUPS }}
+      DISABLE_PASSWORD_AUTH: ${{ secrets.LITEKEEP_DISABLE_PASSWORD_AUTH || vars.LITEKEEP_DISABLE_PASSWORD_AUTH }}
+      AUTH_TRUSTED_ORIGINS: ${{ secrets.LITEKEEP_AUTH_TRUSTED_ORIGINS || vars.LITEKEEP_AUTH_TRUSTED_ORIGINS }}
+      EMAIL_VERIFICATION_REQUIRED: ${{ secrets.LITEKEEP_EMAIL_VERIFICATION_REQUIRED || vars.LITEKEEP_EMAIL_VERIFICATION_REQUIRED }}
+      OAUTH_AUTO_REDIRECT: ${{ secrets.LITEKEEP_OAUTH_AUTO_REDIRECT || vars.LITEKEEP_OAUTH_AUTO_REDIRECT }}
+      OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING: ${{ secrets.LITEKEEP_OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING || vars.LITEKEEP_OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING }}
+      OAUTH_WELLKNOWN_URL: ${{ secrets.LITEKEEP_OAUTH_WELLKNOWN_URL || vars.LITEKEEP_OAUTH_WELLKNOWN_URL }}
+      OAUTH_CLIENT_ID: ${{ secrets.LITEKEEP_OAUTH_CLIENT_ID || vars.LITEKEEP_OAUTH_CLIENT_ID }}
+      OAUTH_CLIENT_SECRET: ${{ secrets.LITEKEEP_OAUTH_CLIENT_SECRET || vars.LITEKEEP_OAUTH_CLIENT_SECRET }}
+      OAUTH_SCOPE: ${{ secrets.LITEKEEP_OAUTH_SCOPE || vars.LITEKEEP_OAUTH_SCOPE }}
+      OAUTH_TOKEN_ENDPOINT_AUTH_METHOD: ${{ secrets.LITEKEEP_OAUTH_TOKEN_ENDPOINT_AUTH_METHOD || vars.LITEKEEP_OAUTH_TOKEN_ENDPOINT_AUTH_METHOD }}
+      OAUTH_PROVIDER_NAME: ${{ secrets.LITEKEEP_OAUTH_PROVIDER_NAME || vars.LITEKEEP_OAUTH_PROVIDER_NAME }}
+      OPENAI_API_KEY: ${{ secrets.LITEKEEP_OPENAI_API_KEY || vars.LITEKEEP_OPENAI_API_KEY }}
+      OPENAI_BASE_URL: ${{ secrets.LITEKEEP_OPENAI_BASE_URL || vars.LITEKEEP_OPENAI_BASE_URL }}
+      INFERENCE_TEXT_MODEL: ${{ secrets.LITEKEEP_INFERENCE_TEXT_MODEL || vars.LITEKEEP_INFERENCE_TEXT_MODEL }}
+      INFERENCE_IMAGE_MODEL: ${{ secrets.LITEKEEP_INFERENCE_IMAGE_MODEL || vars.LITEKEEP_INFERENCE_IMAGE_MODEL }}
+      INFERENCE_LANG: ${{ secrets.LITEKEEP_INFERENCE_LANG || vars.LITEKEEP_INFERENCE_LANG }}
+      INFERENCE_OUTPUT_SCHEMA: ${{ secrets.LITEKEEP_INFERENCE_OUTPUT_SCHEMA || vars.LITEKEEP_INFERENCE_OUTPUT_SCHEMA }}
+      INFERENCE_ENABLE_AUTO_TAGGING: ${{ secrets.LITEKEEP_INFERENCE_ENABLE_AUTO_TAGGING || vars.LITEKEEP_INFERENCE_ENABLE_AUTO_TAGGING }}
+      INFERENCE_ENABLE_AUTO_SUMMARIZATION: ${{ secrets.LITEKEEP_INFERENCE_ENABLE_AUTO_SUMMARIZATION || vars.LITEKEEP_INFERENCE_ENABLE_AUTO_SUMMARIZATION }}
+      WORKERS_AI_TEXT_MODEL: ${{ secrets.LITEKEEP_WORKERS_AI_TEXT_MODEL || vars.LITEKEEP_WORKERS_AI_TEXT_MODEL }}
+      WORKERS_AI_VISION_MODEL: ${{ secrets.LITEKEEP_WORKERS_AI_VISION_MODEL || vars.LITEKEEP_WORKERS_AI_VISION_MODEL }}
+      WORKERS_AI_EMBEDDING_MODEL: ${{ secrets.LITEKEEP_WORKERS_AI_EMBEDDING_MODEL || vars.LITEKEEP_WORKERS_AI_EMBEDDING_MODEL }}
+      CHAT_ENABLED: ${{ secrets.LITEKEEP_CHAT_ENABLED || vars.LITEKEEP_CHAT_ENABLED }}
+      CHAT_MODEL: ${{ secrets.LITEKEEP_CHAT_MODEL || vars.LITEKEEP_CHAT_MODEL }}
+      SEMANTIC_SEARCH_ENABLED: ${{ secrets.LITEKEEP_SEMANTIC_SEARCH_ENABLED || vars.LITEKEEP_SEMANTIC_SEARCH_ENABLED }}
+      EMBEDDING_ENABLE_AUTO_INDEXING: ${{ secrets.LITEKEEP_EMBEDDING_ENABLE_AUTO_INDEXING || vars.LITEKEEP_EMBEDDING_ENABLE_AUTO_INDEXING }}
+      EMBEDDING_OPENAI_API_KEY: ${{ secrets.LITEKEEP_EMBEDDING_OPENAI_API_KEY || vars.LITEKEEP_EMBEDDING_OPENAI_API_KEY }}
+      EMBEDDING_OPENAI_BASE_URL: ${{ secrets.LITEKEEP_EMBEDDING_OPENAI_BASE_URL || vars.LITEKEEP_EMBEDDING_OPENAI_BASE_URL }}
+      EMBEDDING_TEXT_MODEL: ${{ secrets.LITEKEEP_EMBEDDING_TEXT_MODEL || vars.LITEKEEP_EMBEDDING_TEXT_MODEL }}
+      EMBEDDING_DIMENSIONS: ${{ secrets.LITEKEEP_EMBEDDING_DIMENSIONS || vars.LITEKEEP_EMBEDDING_DIMENSIONS }}
+      EMAIL_FROM: ${{ secrets.LITEKEEP_EMAIL_FROM || vars.LITEKEEP_EMAIL_FROM }}
+      RESEND_API_KEY: ${{ secrets.LITEKEEP_RESEND_API_KEY || vars.LITEKEEP_RESEND_API_KEY }}
+      EMAIL_API_URL: ${{ secrets.LITEKEEP_EMAIL_API_URL || vars.LITEKEEP_EMAIL_API_URL }}
+      VIDEO_DOWNLOADER_URL: ${{ secrets.LITEKEEP_VIDEO_DOWNLOADER_URL || vars.LITEKEEP_VIDEO_DOWNLOADER_URL }}
+      VIDEO_DOWNLOADER_TOKEN: ${{ secrets.LITEKEEP_VIDEO_DOWNLOADER_TOKEN || vars.LITEKEEP_VIDEO_DOWNLOADER_TOKEN }}
+
+    steps:
+      - name: Check Credentials
+        run: |
+          for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID BETTER_AUTH_SECRET; do
+            if [ -z "${!var}" ]; then
+              echo "::error::$var cannot be empty."
+              exit 1
+            fi
+          done
+
+          if [ "${#BETTER_AUTH_SECRET}" -lt 32 ]; then
+            echo "::error::BETTER_AUTH_SECRET must be at least 32 characters. Generate one with: openssl rand -hex 32"
+            exit 1
+          fi
+
+          VALID_DOMAINS=()
+          if [ -n "$CUSTOM_DOMAIN" ]; then
+            IFS=',' read -ra domains <<< "$CUSTOM_DOMAIN"
+            for raw_domain in "${domains[@]}"; do
+              domain="${raw_domain#"${raw_domain%%[![:space:]]*}"}"
+              domain="${domain%"${domain##*[![:space:]]}"}"
+              [ -z "$domain" ] && continue
+              if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$domain"; then
+                echo "::error::LITEKEEP_CUSTOM_DOMAIN entries must be bare hostnames (e.g. keep.example.com)."
+                exit 1
+              fi
+              # Masked explicitly because the value can also come from vars and wrangler logs custom domains
+              echo "::add-mask::$domain"
+              VALID_DOMAINS+=("$domain")
+            done
+          fi
+
+          DOMAINS_JSON="[]"
+          if [ "${#VALID_DOMAINS[@]}" -gt 0 ]; then
+            DOMAINS_JSON=$(printf '%s\n' "${VALID_DOMAINS[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+          fi
+
+          while [[ "$PUBLIC_URL" == */ ]]; do PUBLIC_URL="${PUBLIC_URL%/}"; done
+          if [ -z "$PUBLIC_URL" ] && [ "${#VALID_DOMAINS[@]}" -gt 0 ]; then
+            PUBLIC_URL="https://${VALID_DOMAINS[0]}"
+          fi
+          if [ -z "$PUBLIC_URL" ]; then
+            echo "::error::Set LITEKEEP_PUBLIC_URL or LITEKEEP_CUSTOM_DOMAIN."
+            exit 1
+          fi
+          if ! grep -qE '^https://[^/[:space:]]+$' <<< "$PUBLIC_URL"; then
+            echo "::error::LITEKEEP_PUBLIC_URL must be an https:// origin without a path (e.g. https://keep.example.com)."
+            exit 1
+          fi
+          echo "::add-mask::$PUBLIC_URL"
+          echo "::add-mask::${PUBLIC_URL#https://}"
+
+          API_URL="${API_URL:-$PUBLIC_URL}"
+          while [[ "$API_URL" == */ ]]; do API_URL="${API_URL%/}"; done
+          if ! grep -qE '^https?://[^[:space:]]+$' <<< "$API_URL"; then
+            echo "::error::LITEKEEP_API_URL must be a valid http:// or https:// URL."
+            exit 1
+          fi
+
+          printf 'PUBLIC_URL=%s\nAPI_URL=%s\nDOMAINS_JSON=%s\n' "$PUBLIC_URL" "$API_URL" "$DOMAINS_JSON" >> "$GITHUB_ENV"
+
+          if [ -n "$S3_ENDPOINT" ] || [ -n "$S3_BUCKET" ] || [ -n "$S3_ACCESS_KEY_ID" ] || [ -n "$S3_SECRET_ACCESS_KEY" ]; then
+            for var in S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+              if [ -z "${!var}" ]; then
+                echo "::error::Incomplete S3 configuration; LITEKEEP_$var cannot be empty."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ -n "$LIBSQL_URL" ] && { [ -n "$D1_DATABASE_ID" ] || [ -n "$D1_DATABASE_NAME" ]; }; then
+            echo "::error::Configure either LITEKEEP_LIBSQL_URL or LITEKEEP_D1_DATABASE_*, not both."
+            exit 1
+          fi
+
+          for var in CF_BROWSER CF_AI CF_SEND_EMAIL; do
+            case "${!var}" in
+              true | false) ;;
+              *)
+                echo "::error::LITEKEEP_$var must be 'true' or 'false'."
+                exit 1
+                ;;
+            esac
+          done
+
+          if ! grep -qE '^[1-9][0-9]*$' <<< "$VECTORIZE_DIMENSIONS"; then
+            echo "::error::LITEKEEP_VECTORIZE_DIMENSIONS must be a positive integer."
+            exit 1
+          fi
+
+          if [ -n "$CRONS" ] && ! jq -e 'type == "array" and all(.[]; type == "string")' <<< "$CRONS" > /dev/null 2>&1; then
+            echo "::error::LITEKEEP_CRONS must be a JSON array of cron expressions."
+            exit 1
+          fi
+
+          if [ "$CF_BROWSER" != "true" ] && [ -z "$BROWSER_WEBSOCKET_URL" ] && [ -z "$BROWSER_WEB_URL" ] && [ "$CRAWLER_HEADLESS_BROWSER" != "false" ]; then
+            echo "::warning::No external CDP endpoint configured (LITEKEEP_BROWSER_WEBSOCKET_URL or LITEKEEP_BROWSER_WEB_URL); crawler will run without headless browser."
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: LiteUni/litekeep
+          ref: ${{ inputs.version }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "pnpm"
+
+      - name: Install Deps
+        env:
+          # Daily nvchecker dispatches can fire before pnpm's default release-age gate passes
+          PNPM_CONFIG_MINIMUM_RELEASE_AGE: 0
+        run: pnpm install --frozen-lockfile
+
+      - name: Disable Wrangler Telemetry
+        working-directory: apps/worker
+        run: pnpm exec wrangler telemetry disable
+
+      - name: Build Web UI
+        # Trailing ... builds workspace dep @liteuni/litekeep-sdk before @liteuni/litekeep-web
+        run: pnpm --filter @liteuni/litekeep-web... run build
+
+      - name: Setup Wrangler Config
+        working-directory: apps/worker
+        run: |
+          set -o pipefail
+          CONFIG_FILE="wrangler-action.json"
+
+          # Upstream uses TypeScript 7 (no ts.sys) and wrangler.jsonc contains comments and trailing commas
+          cat > jsonc.cjs <<'EOF'
+          const src = require("fs").readFileSync("wrangler.jsonc", "utf8")
+          let out = ""
+          for (let i = 0; i < src.length; i++) {
+            if (src[i] === '"') {
+              let j = i + 1
+              while (j < src.length && src[j] !== '"') j += src[j] === "\\" ? 2 : 1
+              out += src.slice(i, j + 1)
+              i = j
+            } else if (src[i] === "/" && src[i + 1] === "/") {
+              i = src.indexOf("\n", i)
+              if (i < 0) break
+            } else if (src[i] === "/" && src[i + 1] === "*") {
+              const end = src.indexOf("*/", i + 2)
+              if (end < 0) break
+              i = end + 1
+            } else if (src[i] === "}" || src[i] === "]") {
+              out = out.replace(/,\s*$/, "") + src[i]
+            } else {
+              out += src[i]
+            }
+          }
+          process.stdout.write(JSON.stringify(JSON.parse(out)))
+          EOF
+
+          node jsonc.cjs | jq \
+            --arg name "$NAME" \
+            --argjson domains "$DOMAINS_JSON" \
+            --arg libsql_url "$LIBSQL_URL" \
+            --arg s3_endpoint "$S3_ENDPOINT" \
+            --arg queue_http_url "$QUEUE_HTTP_URL" \
+            --arg qstash_token "$QSTASH_TOKEN" \
+            --arg vector_store_url "$VECTOR_STORE_URL" \
+            --arg semantic_search "$SEMANTIC_SEARCH_ENABLED" \
+            --arg cf_browser "$CF_BROWSER" \
+            --arg browser_ws "$BROWSER_WEBSOCKET_URL" \
+            --arg browser_web "$BROWSER_WEB_URL" \
+            --arg headless "$CRAWLER_HEADLESS_BROWSER" \
+            --arg cf_ai "$CF_AI" \
+            --arg cf_send_email "$CF_SEND_EMAIL" \
+            --arg images_http_url "$IMAGES_HTTP_URL" \
+            --arg redis_rest_url "$REDIS_REST_URL" \
+            --arg crons "$CRONS" \
+            '.name = $name
+             | del(."$schema")
+             | if ($domains | length) == 0 then .workers_dev = true
+               else .routes = ($domains | map({ pattern: ., custom_domain: true })) end
+             | if $libsql_url != "" then del(.d1_databases) else . end
+             | if $s3_endpoint != "" then del(.r2_buckets) else . end
+             | if $queue_http_url != "" or $qstash_token != "" then del(.queues) else . end
+             | if $vector_store_url != "" or $semantic_search == "false" then del(.vectorize) else . end
+             | if $cf_browser == "true" and $browser_ws == "" and $browser_web == "" and $headless != "false" then . else del(.browser) end
+             | if $cf_ai == "false" then del(.ai) else . end
+             | if $cf_send_email == "true" then .send_email = [{ name: "EMAIL" }] else . end
+             | if $images_http_url != "" then del(.images) else . end
+             | if $redis_rest_url != "" then del(.ratelimits) else . end
+             | if $crons != "" then .triggers.crons = ($crons | fromjson) else . end' \
+            > "$CONFIG_FILE"
+
+      - name: Setup Database & Apply Migrations
+        run: |
+          if [ -n "$LIBSQL_URL" ]; then
+            cd packages/db
+            node --input-type=module <<'EOF'
+          import { createClient } from "@libsql/client"
+          import { drizzle } from "drizzle-orm/libsql"
+          import { migrate } from "drizzle-orm/libsql/migrator"
+
+          const client = createClient({
+            url: process.env.LIBSQL_URL,
+            authToken: process.env.LIBSQL_AUTH_TOKEN || undefined,
+          })
+          try {
+            await migrate(drizzle(client), { migrationsFolder: "./drizzle" })
+          } finally {
+            client.close()
+          }
+          EOF
+            exit 0
+          fi
+
+          cd apps/worker
+          CONFIG_FILE="wrangler-action.json"
+          DB_NAME="${D1_DATABASE_NAME:-${NAME}-db}"
+
+          if [ -z "$D1_DATABASE_ID" ]; then
+            DB_LIST=$(pnpm exec wrangler d1 list --json)
+            if ! jq -e --arg n "$DB_NAME" '.[] | select(.name == $n)' <<< "$DB_LIST" > /dev/null; then
+              echo "D1 database $DB_NAME does not exist, creating it..."
+              pnpm exec wrangler d1 create "$DB_NAME"
+              DB_LIST=$(pnpm exec wrangler d1 list --json)
+            fi
+            D1_DATABASE_ID=$(jq -r --arg n "$DB_NAME" '.[] | select(.name == $n) | .uuid' <<< "$DB_LIST")
+          fi
+
+          jq --arg n "$DB_NAME" --arg id "$D1_DATABASE_ID" \
+            '.d1_databases = [{ binding: "DB", database_name: $n, database_id: $id, migrations_dir: "../../packages/db/drizzle" }]' \
+            "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+
+          pnpm exec wrangler d1 migrations apply DB --remote -c "$CONFIG_FILE"
+
+      - name: Setup R2 Bucket
+        if: env.S3_ENDPOINT == ''
+        working-directory: apps/worker
+        run: |
+          CONFIG_FILE="wrangler-action.json"
+          BUCKET="${R2_BUCKET_NAME:-${NAME}-assets}"
+
+          if ! pnpm exec wrangler r2 bucket info "$BUCKET" --json > /dev/null 2>&1; then
+            echo "R2 bucket $BUCKET does not exist, creating it..."
+            pnpm exec wrangler r2 bucket create "$BUCKET"
+          fi
+
+          jq --arg b "$BUCKET" \
+            '.r2_buckets = [{ binding: "ASSETS_BUCKET", bucket_name: $b }]' \
+            "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+
+      - name: Setup Queue
+        if: env.QUEUE_HTTP_URL == '' && env.QSTASH_TOKEN == ''
+        working-directory: apps/worker
+        run: |
+          CONFIG_FILE="wrangler-action.json"
+          QUEUE="${QUEUE_NAME:-${NAME}-jobs}"
+
+          if ! pnpm exec wrangler queues info "$QUEUE" > /dev/null 2>&1; then
+            echo "Queue $QUEUE does not exist, creating it..."
+            pnpm exec wrangler queues create "$QUEUE"
+          fi
+
+          jq --arg q "$QUEUE" \
+            '.queues.producers[0].queue = $q | .queues.consumers[0].queue = $q' \
+            "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+
+      - name: Setup Vectorize Index
+        if: env.VECTOR_STORE_URL == '' && env.SEMANTIC_SEARCH_ENABLED != 'false'
+        working-directory: apps/worker
+        run: |
+          CONFIG_FILE="wrangler-action.json"
+          INDEX="${VECTORIZE_INDEX:-${NAME}-vectors}"
+          VEC_LIST=$(pnpm exec wrangler vectorize list --json)
+
+          if ! jq -e --arg n "$INDEX" '.[] | select(.name == $n)' <<< "$VEC_LIST" > /dev/null; then
+            echo "Vectorize index $INDEX does not exist, creating it..."
+            pnpm exec wrangler vectorize create "$INDEX" --dimensions="$VECTORIZE_DIMENSIONS" --metric=cosine
+          fi
+
+          jq --arg idx "$INDEX" \
+            '.vectorize = [{ binding: "VECTORIZE", index_name: $idx }]' \
+            "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE"
+
+      - name: Deploy
+        id: deploy
+        working-directory: apps/worker
+        run: |
+          SECRETS_FILE="$RUNNER_TEMP/litekeep-secrets.json"
+          # Upload runtime config via --secrets-file so it applies atomically on first deploy and stays redacted in public logs
+          jq -n '
+            [
+              "PUBLIC_URL",
+              "API_URL",
+              "BETTER_AUTH_SECRET",
+              "BROWSER_WEBSOCKET_URL",
+              "BROWSER_WEB_URL",
+              "BROWSER_API_KEY",
+              "BROWSER_HEADERS",
+              "CRAWLER_HEADLESS_BROWSER",
+              "LIBSQL_URL",
+              "LIBSQL_AUTH_TOKEN",
+              "S3_ENDPOINT",
+              "S3_BUCKET",
+              "S3_REGION",
+              "S3_ACCESS_KEY_ID",
+              "S3_SECRET_ACCESS_KEY",
+              "S3_SESSION_TOKEN",
+              "S3_FORCE_PATH_STYLE",
+              "QUEUE_HTTP_URL",
+              "QUEUE_AUTH_TOKEN",
+              "QUEUE_WEBHOOK_SECRET",
+              "QUEUE_HEADERS",
+              "QSTASH_URL",
+              "QSTASH_TOKEN",
+              "VECTOR_STORE_URL",
+              "VECTOR_STORE_API_KEY",
+              "VECTOR_STORE_COLLECTION",
+              "IMAGES_HTTP_URL",
+              "IMAGES_AUTH_TOKEN",
+              "REDIS_REST_URL",
+              "REDIS_REST_TOKEN",
+              "DISABLE_SIGNUPS",
+              "DISABLE_PASSWORD_AUTH",
+              "AUTH_TRUSTED_ORIGINS",
+              "EMAIL_VERIFICATION_REQUIRED",
+              "OAUTH_AUTO_REDIRECT",
+              "OAUTH_ALLOW_DANGEROUS_EMAIL_ACCOUNT_LINKING",
+              "OAUTH_WELLKNOWN_URL",
+              "OAUTH_CLIENT_ID",
+              "OAUTH_CLIENT_SECRET",
+              "OAUTH_SCOPE",
+              "OAUTH_TOKEN_ENDPOINT_AUTH_METHOD",
+              "OAUTH_PROVIDER_NAME",
+              "OPENAI_API_KEY",
+              "OPENAI_BASE_URL",
+              "INFERENCE_TEXT_MODEL",
+              "INFERENCE_IMAGE_MODEL",
+              "INFERENCE_LANG",
+              "INFERENCE_OUTPUT_SCHEMA",
+              "INFERENCE_ENABLE_AUTO_TAGGING",
+              "INFERENCE_ENABLE_AUTO_SUMMARIZATION",
+              "WORKERS_AI_TEXT_MODEL",
+              "WORKERS_AI_VISION_MODEL",
+              "WORKERS_AI_EMBEDDING_MODEL",
+              "CHAT_ENABLED",
+              "CHAT_MODEL",
+              "SEMANTIC_SEARCH_ENABLED",
+              "EMBEDDING_ENABLE_AUTO_INDEXING",
+              "EMBEDDING_OPENAI_API_KEY",
+              "EMBEDDING_OPENAI_BASE_URL",
+              "EMBEDDING_TEXT_MODEL",
+              "EMBEDDING_DIMENSIONS",
+              "EMAIL_FROM",
+              "RESEND_API_KEY",
+              "EMAIL_API_URL",
+              "VIDEO_DOWNLOADER_URL",
+              "VIDEO_DOWNLOADER_TOKEN"
+            ]
+            | reduce .[] as $k ({}; if (env[$k] // "") != "" then . + {($k): env[$k]} else . end)
+          ' > "$SECRETS_FILE"
+
+          set +e
+          pnpm exec wrangler deploy -c wrangler-action.json --secrets-file "$SECRETS_FILE" --keep-vars > deploy.log 2>&1
+          DEPLOY_EXIT_CODE=$?
+          rm -f "$SECRETS_FILE"
+          set -e
+
+          # This repository is public, so redact private workers.dev URLs and custom domains before printing deploy output
+          sed -E \
+            -e 's#(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev#(***)#g' \
+            -e 's#^([[:space:]]+)[A-Za-z0-9.-]+ (\(custom domain\))#\1(***) \2#' \
+            deploy.log
+
+          if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
+            echo "::error::wrangler deploy failed"
+            exit 1
+          fi
+
+          WORKER_HOST=$(grep -oE '[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev' deploy.log | head -n 1 || true)
+          WORKER_URL="${WORKER_HOST:+https://$WORKER_HOST}"
+
+          if [ -n "$WORKER_HOST" ]; then
+            echo "::add-mask::$WORKER_HOST"
+            echo "::add-mask::$WORKER_URL"
+          fi
+
+          echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
