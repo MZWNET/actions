@@ -105,12 +105,16 @@ jobs:
 
       - name: Select compatible SFA revision
         working-directory: sing-box-for-android
+        env:
+          CORE_BASE_VERSION: ${{ steps.core_version.outputs.core_base_version }}
         run: |
           sfa_rev="$(python3 - <<'PY'
+          import os
           import re
           import subprocess
           from pathlib import Path
 
+          core_base_version = os.environ["CORE_BASE_VERSION"]
           text = Path("../hiddify-sing-box/experimental/libbox/platform.go").read_text()
           match = re.search(r"type PlatformInterface interface \{(.*?)\n\}", text, re.S)
           if not match:
@@ -119,6 +123,8 @@ jobs:
           # Hiddify adds SystemCertificates on top of upstream SFA; stripped before building libbox.aar
           go_methods.discard("systemcertificates")
           has_ffi = Path("../hiddify-sing-box/experimental/libbox/ffi.json").is_file()
+          taildrop_go = Path("../hiddify-sing-box/experimental/libbox/command_types_taildrop.go")
+          has_pull_taildrop = taildrop_go.is_file() and "ReadChunk(" in taildrop_go.read_text()
 
           ignore_overrides = {
               "onstartcommand",
@@ -132,34 +138,71 @@ jobs:
               "app/src/main/java/io/nekohasekai/sfa/bg/VPNService.kt",
               "app/src/main/java/io/nekohasekai/sfa/bg/ProxyService.kt",
           ]
+          taildrop_path = "app/src/main/java/io/nekohasekai/sfa/compose/screen/tools/TaildropSendManager.kt"
+
+          cat_file = subprocess.Popen(
+              ["git", "cat-file", "--batch"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+          )
 
           def git_show(rev: str, path: str):
-              res = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True)
-              return res.stdout if res.returncode == 0 else None
+              cat_file.stdin.write(f"{rev}:{path}\n".encode())
+              cat_file.stdin.flush()
+              parts = cat_file.stdout.readline().decode().split()
+              if len(parts) != 3:
+                  return None
+              body = cat_file.stdout.read(int(parts[2]) + 1)
+              if parts[1] != "blob":
+                  return None
+              return body[:-1].decode("utf-8")
 
           revs = subprocess.check_output(["git", "rev-list", "HEAD"], text=True).splitlines()
-          matched_rev = None
-          for rev in revs:
-              contents = []
-              for path in files:
-                  content = git_show(rev, path)
-                  if content is None:
+          fallback_rev = None
+          exact_version_rev = None
+          try:
+              for rev in revs:
+                  contents = []
+                  for path in files:
+                      content = git_show(rev, path)
+                      if content is None:
+                          break
+                      contents.append(content)
+                  if len(contents) != len(files):
+                      if fallback_rev is not None:
+                          break
+                      continue
+                  wrapper_kt, *_ = contents
+                  uses_ffi = "InterfaceUpdateListenerRef" in wrapper_kt
+                  sfa_methods = {
+                      m.lower()
+                      for m in re.findall(r"^    override fun ([A-Za-z0-9_]+)\s*\(", "\n".join(contents), re.M)
+                  } - ignore_overrides
+                  if uses_ffi != has_ffi or sfa_methods != go_methods:
+                      if fallback_rev is not None:
+                          break
+                      continue
+                  taildrop_kt = git_show(rev, taildrop_path)
+                  if taildrop_kt is not None and ("fun readChunk(" in taildrop_kt) != has_pull_taildrop:
+                      continue
+                  if fallback_rev is None:
+                      fallback_rev = rev
+                  ver_props = git_show(rev, "version.properties") or ""
+                  rev_version = ""
+                  for line in ver_props.splitlines():
+                      if line.startswith("VERSION_NAME="):
+                          rev_version = line.split("=", 1)[1].strip().removeprefix("v")
+                          break
+                  if rev_version == core_base_version:
+                      # Post-release commits keep VERSION_NAME until the next bump, so keep walking to the oldest match
+                      exact_version_rev = rev
+                  elif exact_version_rev is not None:
                       break
-                  contents.append(content)
-              if len(contents) != len(files):
-                  continue
-              wrapper_kt, *_ = contents
-              uses_ffi = "InterfaceUpdateListenerRef" in wrapper_kt
-              if uses_ffi != has_ffi:
-                  continue
-              sfa_methods = {
-                  m.lower()
-                  for m in re.findall(r"^    override fun ([A-Za-z0-9_]+)\s*\(", "\n".join(contents), re.M)
-              } - ignore_overrides
-              if sfa_methods == go_methods:
-                  matched_rev = rev
-                  break
+          finally:
+              cat_file.stdin.close()
+              cat_file.wait()
 
+          matched_rev = exact_version_rev or fallback_rev
           if not matched_rev:
               raise RuntimeError(f"No compatible sing-box-for-android revision found (has_ffi={has_ffi}, methods={sorted(go_methods)})")
           print(matched_rev)
@@ -239,6 +282,28 @@ jobs:
               if replaced != 1 or "iif.SystemCertificates(" in service_text:
                   raise RuntimeError(f"Failed to stub SystemCertificates in {service_go}")
               service_go.write_text(service_text)
+
+          # SFA rebased dev onto main after adding ShellSession.stderrFD (upstream sing-box e08fe30a2e)
+          ssh_shell_go = Path("experimental/libbox/ssh_shell.go")
+          if ssh_shell_go.is_file():
+              ssh_shell_raw = ssh_shell_go.read_text()
+              if "StderrFD(" not in ssh_shell_raw:
+                  ssh_shell_marker = "\tMasterFD() int32\n"
+                  if ssh_shell_marker not in ssh_shell_raw:
+                      raise RuntimeError(f"Expected MasterFD in {ssh_shell_go}")
+                  ssh_shell_go.write_text(
+                      ssh_shell_raw.replace(ssh_shell_marker, ssh_shell_marker + "\tStderrFD() int32\n", 1)
+                  )
+
+                  native_shell_go = Path("experimental/libbox/native_shell_session.go")
+                  native_shell_raw = native_shell_go.read_text()
+                  native_master_fn = "func (s *nativeShellSession) MasterFD() int32 {\n\treturn int32(s.shell.MasterFD())\n}\n"
+                  if native_master_fn not in native_shell_raw:
+                      raise RuntimeError(f"Expected MasterFD method in {native_shell_go}")
+                  native_stderr_fn = "\nfunc (s *nativeShellSession) StderrFD() int32 {\n\treturn -1\n}\n"
+                  native_shell_go.write_text(
+                      native_shell_raw.replace(native_master_fn, native_master_fn + native_stderr_fn, 1)
+                  )
 
           # Break recursive CommandServer -> platformHandler -> WriteMessage promotion loop on LevelMessageWriter
           platform_handler_go = Path("daemon/h_platform.go")
