@@ -155,6 +155,39 @@ if libbox_monitor_go.is_file():
         )
         libbox_monitor_go.write_text(monitor_text)
 
+# SFA rebased dev onto main and squashed VPNAuthLinks/RequestVPNDeviceCode into unified VPN auth
+vpn_types_go = Path("experimental/libbox/command_types_vpn.go")
+if vpn_types_go.is_file():
+    vpn_types_text = vpn_types_go.read_text()
+    if "type VPNAuthLinks struct" not in vpn_types_text:
+        if '"net/url"' not in vpn_types_text:
+            vpn_types_text = replace_once(
+                vpn_types_text,
+                '\t"context"\n',
+                '\t"context"\n\t"net/url"\n',
+                vpn_types_go,
+            )
+        # Use Urls so sing-ffi < v0.1.0-beta.9 emits Kotlin property urls instead of urLs
+        vpn_types_text = replace_once(
+            vpn_types_text,
+            "\tOpenURL    string\n\tHasBrowser bool\n\tBrowser    VPNBrowserRequest\n}\n",
+            "\tOpenURL    string\n\tHasBrowser bool\n\tBrowser    VPNBrowserRequest\n\tHasLinks   bool\n\tLinks      VPNAuthLinks\n}\n\ntype VPNAuthLinks struct {\n\tUrls                 []VPNAuthURL\n\tCanRequestDeviceCode bool\n}\n\ntype VPNAuthURL struct {\n\tURL      string\n\tLocal    bool\n\tCode     string\n\tDeadline int64\n}\n",
+            vpn_types_go,
+        )
+        vpn_types_text = replace_once(
+            vpn_types_text,
+            "func (c *CommandClient) CancelVPNAuthChallenge(target VPNAuthTarget) error {\n",
+            'func (c *CommandClient) RequestVPNDeviceCode(target VPNAuthTarget) error {\n\treturn E.New("device code authentication is not supported")\n}\n\nfunc (c *CommandClient) CancelVPNAuthChallenge(target VPNAuthTarget) error {\n',
+            vpn_types_go,
+        )
+        vpn_types_text = replace_once(
+            vpn_types_text,
+            "\t\tOpenURL:  challenge.GetOpenURL(),\n\t}\n",
+            '\t\tOpenURL:  challenge.GetOpenURL(),\n\t}\n\tif parsed, err := url.Parse(result.OpenURL); err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Hostname() != "" {\n\t\tresult.HasLinks = true\n\t\tresult.Links = VPNAuthLinks{\n\t\t\tUrls: []VPNAuthURL{{URL: result.OpenURL, Deadline: challenge.Deadline}},\n\t\t}\n\t}\n',
+            vpn_types_go,
+        )
+        vpn_types_go.write_text(vpn_types_text)
+
 # Synchronize netmon's interface getter across hot reloads that start the replacement endpoint before closing the old one
 netmon_state_go = Path("replace/tailscale/net/netmon/state.go")
 if netmon_state_go.is_file():

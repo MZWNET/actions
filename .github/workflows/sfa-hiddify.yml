@@ -130,6 +130,7 @@ jobs:
           # Hiddify adds SystemCertificates on top of upstream SFA; stripped before building libbox.aar
           go_methods.discard("systemcertificates")
           has_ffi = Path("../hiddify-sing-box/experimental/libbox/ffi.json").is_file()
+          has_redirect_packet_fd = "RedirectPacketFileDescriptor(" in text
           taildrop_go = Path("../hiddify-sing-box/experimental/libbox/command_types_taildrop.go")
           has_pull_taildrop = taildrop_go.is_file() and "ReadChunk(" in taildrop_go.read_text()
 
@@ -188,6 +189,8 @@ jobs:
                   if uses_ffi != has_ffi or sfa_methods != go_methods:
                       if fallback_rev is not None:
                           break
+                      continue
+                  if ("redirectPacketFileDescriptor(" in wrapper_kt) != has_redirect_packet_fd:
                       continue
                   taildrop_kt = git_show(rev, taildrop_path)
                   if taildrop_kt is not None and ("fun readChunk(" in taildrop_kt) != has_pull_taildrop:
