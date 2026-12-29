@@ -1192,6 +1192,33 @@ if outbound_monitoring_go.is_file():
         )
         outbound_monitoring_go.write_text(monitoring_text)
 
+# Support platform power event listeners (including SING_BOX_POWER_SOCK on Linux and Android)
+assets_dir = Path(__file__).resolve().parent
+route_dir = Path("route")
+if not route_dir.is_dir():
+    raise RuntimeError(f"Expected directory not found: {route_dir}")
+for power_file in ("power_darwin.go", "power_linux.go", "power_other.go"):
+    (route_dir / power_file).write_bytes((assets_dir / power_file).read_bytes())
+
+route_network_go = route_dir / "network.go"
+if not route_network_go.is_file():
+    raise RuntimeError(f"Expected file not found: {route_network_go}")
+network_text = route_network_go.read_text()
+if "newPlatformPowerListener(" not in network_text:
+    network_text = replace_once(
+        network_text,
+        'if runtime.GOOS == "windows" {',
+        'if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "android" {',
+        route_network_go,
+    )
+    network_text = replace_once(
+        network_text,
+        "winpowrprof.NewEventListener(r.notifyWindowsPowerEvent)",
+        "newPlatformPowerListener(r.notifyWindowsPowerEvent)",
+        route_network_go,
+    )
+    route_network_go.write_text(network_text)
+
 hiddify_tags = [
     "with_gvisor",
     "with_grpc",
