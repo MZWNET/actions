@@ -1252,6 +1252,113 @@ if "newPlatformPowerListener(" not in network_text:
     )
     route_network_go.write_text(network_text)
 
+# Emit ICMP/ICMPv6 Port Unreachable for TPROXY UDP rejections carrying R.ErrReset and unwrap v4-mapped destinations
+redirect_dir = Path("protocol/redirect")
+if redirect_dir.is_dir():
+    for icmp_file in ("tproxy_icmp_linux.go", "tproxy_icmp_other.go", "tproxy_icmp_linux_test.go"):
+        (redirect_dir / icmp_file).write_bytes((assets_dir / icmp_file).read_bytes())
+
+    tproxy_go = redirect_dir / "tproxy.go"
+    if tproxy_go.is_file():
+        tproxy_text = tproxy_go.read_text()
+        tproxy_changed = False
+        if "M.SocksaddrFromNetIP(destination).Unwrap()" not in tproxy_text:
+            tproxy_text = replace_once(
+                tproxy_text,
+                "M.SocksaddrFromNetIP(destination)",
+                "M.SocksaddrFromNetIP(destination).Unwrap()",
+                tproxy_go,
+            )
+            tproxy_changed = True
+        if "icmpSender" not in tproxy_text:
+            tproxy_text = replace_once(
+                tproxy_text,
+                "\tudpNat   *tun.UDPNat\n",
+                "\tudpNat     *tun.UDPNat\n\ticmpSender *tproxyICMPSender\n",
+                tproxy_go,
+            )
+            tproxy_text = replace_once(
+                tproxy_text,
+                "\t\tlogger:  logger,\n\t}\n",
+                "\t\tlogger:     logger,\n\t\ticmpSender: newTProxyICMPSender(ctx, options.ListenOptions),\n\t}\n",
+                tproxy_go,
+            )
+            tproxy_text = replace_once(
+                tproxy_text,
+                "\tscope.Add(t.listener.Close)\n",
+                "\tscope.Add(t.listener.Close)\n\tscope.Add(t.icmpSender.close)\n",
+                tproxy_go,
+            )
+            tproxy_text = replace_once(
+                tproxy_text,
+                "\treturn true, ctx, writer, func(it error) {\n",
+                "\treturn true, ctx, writer, func(it error) {\n\t\tt.icmpSender.send(writer.source, writer.destination.AddrPort(), it)\n",
+                tproxy_go,
+            )
+            tproxy_changed = True
+        if tproxy_changed:
+            tproxy_go.write_text(tproxy_text)
+
+# Prefer Mark==0 0xFFFF rules and live unicast default routes when detecting Android's default interface without PlatformInterface
+monitor_android_go = Path("replace/sing-tun/monitor_android.go")
+if monitor_android_go.is_file():
+    monitor_text = monitor_android_go.read_text()
+    if "fallbackTableIndex" not in monitor_text:
+        if '"golang.org/x/sys/unix"' not in monitor_text:
+            monitor_text = replace_once(
+                monitor_text,
+                '\tE "github.com/sagernet/sing/common/exceptions"\n)',
+                '\tE "github.com/sagernet/sing/common/exceptions"\n\n\t"golang.org/x/sys/unix"\n)',
+                monitor_android_go,
+            )
+        monitor_text = replace_once(
+            monitor_text,
+            "\tvar defaultTableIndex int\n\tvar vpnEnabled bool\n",
+            "\tvar defaultTableIndex int\n\tvar fallbackTableIndex int\n\tvar vpnEnabled bool\n",
+            monitor_android_go,
+        )
+        monitor_text = replace_once(
+            monitor_text,
+            "\t\tif rule.Mask == 0xFFFF {\n\t\t\tdefaultTableIndex = rule.Table\n\t\t\tbreak\n\t\t}\n\t}\n",
+            "\t\tif rule.UIDRange != nil || rule.Table == 0 {\n\t\t\tcontinue\n\t\t}\n\t\tif rule.Mask == 0xFFFF {\n\t\t\tif rule.Mark == 0 {\n\t\t\t\tdefaultTableIndex = rule.Table\n\t\t\t\tbreak\n\t\t\t}\n\t\t\tif fallbackTableIndex == 0 {\n\t\t\t\tfallbackTableIndex = rule.Table\n\t\t\t}\n\t\t}\n\t}\n\tif defaultTableIndex == 0 {\n\t\tdefaultTableIndex = fallbackTableIndex\n\t}\n",
+            monitor_android_go,
+        )
+        monitor_text = replace_once(
+            monitor_text,
+            "\tvar link netlink.Link\n\tlink, err = netlink.LinkByIndex(routes[0].LinkIndex)\n",
+            '\tlinkIndex := selectDefaultRouteLinkIndex(routes)\n\tif linkIndex == 0 {\n\t\treturn E.Extend(ErrNoRoute, "no usable route in default table ", defaultTableIndex)\n\t}\n\n\tvar link netlink.Link\n\tlink, err = netlink.LinkByIndex(linkIndex)\n',
+            monitor_android_go,
+        )
+        monitor_text += (
+            "\nfunc selectDefaultRouteLinkIndex(routes []netlink.Route) int {\n"
+            "\tfor _, route := range routes {\n"
+            "\t\tif route.Type != unix.RTN_UNICAST || route.Flags&unix.RTNH_F_DEAD != 0 {\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tlinkIndex := route.LinkIndex\n"
+            "\t\tif linkIndex == 0 {\n"
+            "\t\t\tfor _, nexthop := range route.MultiPath {\n"
+            "\t\t\t\tif nexthop.Flags&unix.RTNH_F_DEAD == 0 && nexthop.LinkIndex > 0 {\n"
+            "\t\t\t\t\tlinkIndex = nexthop.LinkIndex\n"
+            "\t\t\t\t\tbreak\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif linkIndex <= 0 {\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tif route.Dst == nil {\n"
+            "\t\t\treturn linkIndex\n"
+            "\t\t}\n"
+            "\t\tif ones, _ := route.Dst.Mask.Size(); ones == 0 {\n"
+            "\t\t\treturn linkIndex\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\treturn 0\n"
+            "}\n"
+        )
+        monitor_android_go.write_text(monitor_text)
+
 hiddify_tags = [
     "with_gvisor",
     "with_grpc",
