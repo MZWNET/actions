@@ -257,7 +257,7 @@ jobs:
         run: |
           git tag -f "v${CORE_VERSION}"
           mkdir -p ../sing-box-for-android/app/libs
-          python3 ../workspace/assets/sfa-hiddify/patch_hiddify_sing_box.py
+          python3 ../workspace/assets/hiddify-sing-box/patch_hiddify_sing_box.py
 
           if [ -f experimental/libbox/ffi.json ]; then
             kotlin_ver="$(sed -n -E 's/.*org\.jetbrains\.kotlin\.android"\)?[[:space:]]+version[[:space:]]+"([^"]+)".*/\1/p' ../sing-box-for-android/build.gradle.kts 2>/dev/null | head -n 1)"
