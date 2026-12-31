@@ -40,10 +40,19 @@ def select_rev() -> None:
         if not go_file.name.endswith("_test.go")
     )
 
+    client_reports_go = libbox_dir / "command_client_reports.go"
+    if not client_reports_go.is_file():
+        raise RuntimeError(
+            "hiddify-sing-box revision predates desktop libbox support "
+            "(missing experimental/libbox/command_client_reports.go)"
+        )
+    core_has_report_subtype = "Subtype" in client_reports_go.read_text(encoding="utf-8")
+
     required_files = [
         "Directory.Build.props",
         "SFW/Tools/Tunnels.cs",
         "SFW/Tools/Taildrop.cs",
+        "SFW/Tools/Reports.cs",
     ]
     cat_file = subprocess.Popen(
         ["git", "cat-file", "--batch"],
@@ -79,14 +88,16 @@ def select_rev() -> None:
                 if fallback_rev is not None:
                     break
                 continue
-            props, tunnels_cs, taildrop_cs = contents
+            props, tunnels_cs, taildrop_cs, reports_cs = contents
             rev_has_netbird = git_show(rev, "SFW/Tools/NetBird.cs") is not None
             rev_has_pull_taildrop = "SendTaildropFilesAsync(" in taildrop_cs
             rev_has_unified_vpn = "VPNEndpointStatus" in tunnels_cs
+            rev_has_report_subtype = "Entry.Subtype" in reports_cs
             if (
                 rev_has_netbird != has_netbird
                 or rev_has_pull_taildrop != has_pull_taildrop
                 or rev_has_unified_vpn != has_unified_vpn
+                or (core_has_report_subtype and not rev_has_report_subtype)
             ):
                 if fallback_rev is not None:
                     break

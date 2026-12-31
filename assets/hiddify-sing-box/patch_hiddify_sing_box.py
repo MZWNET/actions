@@ -194,6 +194,25 @@ if vpn_types_go.is_file():
         )
         vpn_types_go.write_text(vpn_types_text)
 
+# SFW bc125cd666+ added Subtype to ReportEntry for goroutine leak crash reports
+if args.platform == "windows":
+    client_reports_go = Path("experimental/libbox/command_client_reports.go")
+    sfw_reports_cs = Path("../sing-box-for-windows/SFW/Tools/Reports.cs")
+    if (
+        client_reports_go.is_file()
+        and sfw_reports_cs.is_file()
+        and "Entry.Subtype" in sfw_reports_cs.read_text(encoding="utf-8")
+    ):
+        reports_text = client_reports_go.read_text(encoding="utf-8")
+        if "Subtype" not in reports_text:
+            reports_text = replace_once(
+                reports_text,
+                "type ReportEntry struct {\n\tName       string\n\tRecordedAt int64\n\tIsRead     bool\n}\n",
+                "type ReportEntry struct {\n\tName       string\n\tRecordedAt int64\n\tIsRead     bool\n\tSubtype    string\n}\n",
+                client_reports_go,
+            )
+            client_reports_go.write_text(reports_text, encoding="utf-8")
+
 # Synchronize netmon's interface getter across hot reloads that start the replacement endpoint before closing the old one
 netmon_state_go = Path("replace/tailscale/net/netmon/state.go")
 if netmon_state_go.is_file():
