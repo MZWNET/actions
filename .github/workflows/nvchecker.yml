@@ -78,6 +78,7 @@ jobs:
               "openeuicc-",
               "sd-",
               "sfa-",
+              "sfw-",
               "whisper_cpp-",
             ];
             const KEEP_COUNT_MATCHED = 5;

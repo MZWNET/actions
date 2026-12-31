@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
+import argparse
 import json
 import re
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description="Patch hiddify-sing-box for SFA or SFW builds")
+parser.add_argument("--platform", choices=("android", "windows"), default="android")
+args = parser.parse_args()
 
 # Hiddify v6.0.0 pinned a tailscale commit with a byte-vs-uint32 initiation type mismatch
 magicsock_go = Path("replace/tailscale/wgengine/magicsock/magicsock.go")
@@ -167,11 +172,12 @@ if vpn_types_go.is_file():
                 '\t"context"\n\t"net/url"\n',
                 vpn_types_go,
             )
-        # Use Urls so sing-ffi < v0.1.0-beta.9 emits Kotlin property urls instead of urLs
+        # sing-ffi < v0.1.0-beta.9 turns URLs into Kotlin urLs, whereas C# keeps the Go field name for SFW
+        urls_field = "Urls" if args.platform == "android" else "URLs"
         vpn_types_text = replace_once(
             vpn_types_text,
             "\tOpenURL    string\n\tHasBrowser bool\n\tBrowser    VPNBrowserRequest\n}\n",
-            "\tOpenURL    string\n\tHasBrowser bool\n\tBrowser    VPNBrowserRequest\n\tHasLinks   bool\n\tLinks      VPNAuthLinks\n}\n\ntype VPNAuthLinks struct {\n\tUrls                 []VPNAuthURL\n\tCanRequestDeviceCode bool\n}\n\ntype VPNAuthURL struct {\n\tURL      string\n\tLocal    bool\n\tCode     string\n\tDeadline int64\n}\n",
+            f"\tOpenURL    string\n\tHasBrowser bool\n\tBrowser    VPNBrowserRequest\n\tHasLinks   bool\n\tLinks      VPNAuthLinks\n}}\n\ntype VPNAuthLinks struct {{\n\t{urls_field}                 []VPNAuthURL\n\tCanRequestDeviceCode bool\n}}\n\ntype VPNAuthURL struct {{\n\tURL      string\n\tLocal    bool\n\tCode     string\n\tDeadline int64\n}}\n",
             vpn_types_go,
         )
         vpn_types_text = replace_once(
@@ -183,7 +189,7 @@ if vpn_types_go.is_file():
         vpn_types_text = replace_once(
             vpn_types_text,
             "\t\tOpenURL:  challenge.GetOpenURL(),\n\t}\n",
-            '\t\tOpenURL:  challenge.GetOpenURL(),\n\t}\n\tif parsed, err := url.Parse(result.OpenURL); err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Hostname() != "" {\n\t\tresult.HasLinks = true\n\t\tresult.Links = VPNAuthLinks{\n\t\t\tUrls: []VPNAuthURL{{URL: result.OpenURL, Deadline: challenge.Deadline}},\n\t\t}\n\t}\n',
+            f'\t\tOpenURL:  challenge.GetOpenURL(),\n\t}}\n\tif parsed, err := url.Parse(result.OpenURL); err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Hostname() != "" {{\n\t\tresult.HasLinks = true\n\t\tresult.Links = VPNAuthLinks{{\n\t\t\t{urls_field}: []VPNAuthURL{{{{URL: result.OpenURL, Deadline: challenge.Deadline}}}},\n\t\t}}\n\t}}\n',
             vpn_types_go,
         )
         vpn_types_go.write_text(vpn_types_text)
@@ -1382,6 +1388,128 @@ if build_libbox.is_file():
     addition = f'\n\tsharedTags = append(sharedTags, {tag_args})'
     build_libbox.write_text(text.replace(marker, marker + addition, 1))
 
+# Compare -hiddify-<semver> suffixes so SFW update checks distinguish fork releases sharing a base version
+badversion_go = Path("common/badversion/version.go")
+if badversion_go.is_file():
+    badversion_text = badversion_go.read_text()
+    if "forkVersion" not in badversion_text:
+        badversion_text = replace_once(
+            badversion_text,
+            "\tPreReleaseVersion    int\n}\n",
+            "\tPreReleaseVersion    int\n\t// Value type keeps Version comparable with ==\n\tfork                 forkVersion\n}\n\ntype forkVersion struct {\n\thas                  bool\n\tmajor                int\n\tminor                int\n\tpatch                int\n\tcommit               string\n\tpreReleaseIdentifier string\n\tpreReleaseVersion    int\n}\n",
+            badversion_go,
+        )
+        badversion_text = replace_once(
+            badversion_text,
+            "\t\tif preReleaseIdentifier < anotherPreReleaseIdentifier {\n\t\t\treturn true\n\t\t} else if preReleaseIdentifier > anotherPreReleaseIdentifier {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn false\n}\n",
+            "\t\tif preReleaseIdentifier < anotherPreReleaseIdentifier {\n\t\t\treturn true\n\t\t} else if preReleaseIdentifier > anotherPreReleaseIdentifier {\n\t\t\treturn false\n\t\t}\n\t}\n\tif v.PreReleaseIdentifier == anotherVersion.PreReleaseIdentifier {\n\t\treturn compareForkVersion(v.fork, anotherVersion.fork)\n\t}\n\treturn false\n}\n\nfunc compareForkVersion(left forkVersion, right forkVersion) bool {\n\tif left.has != right.has {\n\t\treturn left.has\n\t}\n\tif !left.has {\n\t\treturn false\n\t}\n\tif left.major > right.major {\n\t\treturn true\n\t} else if left.major < right.major {\n\t\treturn false\n\t}\n\tif left.minor > right.minor {\n\t\treturn true\n\t} else if left.minor < right.minor {\n\t\treturn false\n\t}\n\tif left.patch > right.patch {\n\t\treturn true\n\t} else if left.patch < right.patch {\n\t\treturn false\n\t}\n\tif left.preReleaseIdentifier == \"\" && right.preReleaseIdentifier != \"\" {\n\t\treturn true\n\t} else if left.preReleaseIdentifier != \"\" && right.preReleaseIdentifier == \"\" {\n\t\treturn false\n\t}\n\tif left.preReleaseIdentifier != \"\" && right.preReleaseIdentifier != \"\" {\n\t\tif left.preReleaseIdentifier == right.preReleaseIdentifier {\n\t\t\tif left.preReleaseVersion > right.preReleaseVersion {\n\t\t\t\treturn true\n\t\t\t} else if left.preReleaseVersion < right.preReleaseVersion {\n\t\t\t\treturn false\n\t\t\t}\n\t\t}\n\t\tleftRank := parsePreReleaseIdentifier(left.preReleaseIdentifier)\n\t\trightRank := parsePreReleaseIdentifier(right.preReleaseIdentifier)\n\t\tif leftRank < rightRank {\n\t\t\treturn true\n\t\t} else if leftRank > rightRank {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn false\n}\n",
+            badversion_go,
+        )
+        badversion_text = replace_once(
+            badversion_text,
+            '\t} else if strings.HasPrefix(identifier, "alpha") {\n\t\treturn 3\n\t}\n\treturn 0\n',
+            '\t} else if strings.HasPrefix(identifier, "alpha") {\n\t\treturn 3\n\t} else if strings.HasPrefix(identifier, "dev") {\n\t\treturn 4\n\t}\n\treturn 0\n',
+            badversion_go,
+        )
+        old_parse = (
+            "func Parse(versionName string) (version Version) {\n"
+            '\tversionName = strings.TrimPrefix(versionName, "v")\n'
+            '\tif strings.Contains(versionName, "-") {\n'
+            '\t\tparts := strings.Split(versionName, "-")\n'
+            "\t\tversionName = parts[0]\n"
+            "\t\tidentifier := parts[1]\n"
+            '\t\tif strings.Contains(identifier, ".") {\n'
+            '\t\t\tidentifierParts := strings.Split(identifier, ".")\n'
+            "\t\t\tversion.PreReleaseIdentifier = identifierParts[0]\n"
+            "\t\t\tif len(identifierParts) >= 2 {\n"
+            "\t\t\t\tversion.PreReleaseVersion, _ = strconv.Atoi(identifierParts[1])\n"
+            "\t\t\t}\n"
+            "\t\t} else {\n"
+            '\t\t\tif strings.HasPrefix(identifier, "alpha") {\n'
+            '\t\t\t\tversion.PreReleaseIdentifier = "alpha"\n'
+            "\t\t\t\tversion.PreReleaseVersion, _ = strconv.Atoi(identifier[5:])\n"
+            '\t\t\t} else if strings.HasPrefix(identifier, "beta") {\n'
+            '\t\t\t\tversion.PreReleaseIdentifier = "beta"\n'
+            "\t\t\t\tversion.PreReleaseVersion, _ = strconv.Atoi(identifier[4:])\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tversion.Commit = identifier\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            '\tversionElements := strings.Split(versionName, ".")\n'
+            "\tversionLen := len(versionElements)\n"
+            "\tif versionLen >= 1 {\n"
+            "\t\tversion.Major, _ = strconv.Atoi(versionElements[0])\n"
+            "\t}\n"
+            "\tif versionLen >= 2 {\n"
+            "\t\tversion.Minor, _ = strconv.Atoi(versionElements[1])\n"
+            "\t}\n"
+            "\tif versionLen >= 3 {\n"
+            "\t\tversion.Patch, _ = strconv.Atoi(versionElements[2])\n"
+            "\t}\n"
+            "\treturn\n"
+            "}\n"
+        )
+        new_parse = (
+            "func Parse(versionName string) (version Version) {\n"
+            '\tversionName = strings.TrimPrefix(versionName, "v")\n'
+            '\tbasePart, forkPart, hasFork := strings.Cut(versionName, "-hiddify-")\n'
+            "\tbase := parseSingleVersion(basePart)\n"
+            "\tversion = Version{\n"
+            "\t\tMajor:                base.major,\n"
+            "\t\tMinor:                base.minor,\n"
+            "\t\tPatch:                base.patch,\n"
+            "\t\tCommit:               base.commit,\n"
+            "\t\tPreReleaseIdentifier: base.preReleaseIdentifier,\n"
+            "\t\tPreReleaseVersion:    base.preReleaseVersion,\n"
+            "\t}\n"
+            '\tif hasFork && forkPart != "" {\n'
+            "\t\tfork := parseSingleVersion(forkPart)\n"
+            "\t\tfork.has = true\n"
+            "\t\tversion.fork = fork\n"
+            "\t}\n"
+            "\treturn\n"
+            "}\n\n"
+            "func parseSingleVersion(versionName string) (version forkVersion) {\n"
+            '\tif strings.Contains(versionName, "-") {\n'
+            '\t\tparts := strings.Split(versionName, "-")\n'
+            "\t\tversionName = parts[0]\n"
+            "\t\tidentifier := parts[1]\n"
+            '\t\tif strings.Contains(identifier, ".") {\n'
+            '\t\t\tidentifierParts := strings.Split(identifier, ".")\n'
+            "\t\t\tversion.preReleaseIdentifier = identifierParts[0]\n"
+            "\t\t\tif len(identifierParts) >= 2 {\n"
+            "\t\t\t\tversion.preReleaseVersion, _ = strconv.Atoi(identifierParts[1])\n"
+            "\t\t\t}\n"
+            "\t\t} else {\n"
+            '\t\t\tif strings.HasPrefix(identifier, "alpha") {\n'
+            '\t\t\t\tversion.preReleaseIdentifier = "alpha"\n'
+            "\t\t\t\tversion.preReleaseVersion, _ = strconv.Atoi(identifier[5:])\n"
+            '\t\t\t} else if strings.HasPrefix(identifier, "beta") {\n'
+            '\t\t\t\tversion.preReleaseIdentifier = "beta"\n'
+            "\t\t\t\tversion.preReleaseVersion, _ = strconv.Atoi(identifier[4:])\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tversion.commit = identifier\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            '\tversionElements := strings.Split(versionName, ".")\n'
+            "\tversionLen := len(versionElements)\n"
+            "\tif versionLen >= 1 {\n"
+            "\t\tversion.major, _ = strconv.Atoi(versionElements[0])\n"
+            "\t}\n"
+            "\tif versionLen >= 2 {\n"
+            "\t\tversion.minor, _ = strconv.Atoi(versionElements[1])\n"
+            "\t}\n"
+            "\tif versionLen >= 3 {\n"
+            "\t\tversion.patch, _ = strconv.Atoi(versionElements[2])\n"
+            "\t}\n"
+            "\treturn\n"
+            "}\n"
+        )
+        badversion_text = replace_once(badversion_text, old_parse, new_parse, badversion_go)
+        badversion_go.write_text(badversion_text)
+
 ffi_json = Path("experimental/libbox/ffi.json")
 if ffi_json.is_file():
     data = json.loads(ffi_json.read_text())
@@ -1407,6 +1535,12 @@ if ffi_json.is_file():
     for symbol in hiddify_exports:
         if symbol not in excludes:
             excludes.append(symbol)
-    # Skip android-legacy; this workflow only builds minSdk 24 otherRelease
-    data["platforms"] = [p for p in data.get("platforms", []) if p.get("id") != "android-legacy"]
+    if args.platform == "android":
+        # Skip android-legacy; this workflow only builds minSdk 24 otherRelease
+        data["platforms"] = [p for p in data.get("platforms", []) if p.get("id") != "android-legacy"]
+    elif args.platform == "windows":
+        # Limit C# packaging to win-x64 so sing-ffi builds natively with MinGW without Zig
+        for platform in data.get("platforms", []):
+            if platform.get("id") == "windows" or platform.get("type") == "csharp":
+                platform["targets"] = ["windows/amd64"]
     ffi_json.write_text(json.dumps(data, indent=2) + "\n")

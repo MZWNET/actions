@@ -1,0 +1,411 @@
+name: Build SFW (Hiddify)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sfw-hiddify-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve Hiddify sing-box revision
+        id: resolve
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          semver="${INPUT_VERSION#v}"
+          if [[ ! "$semver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$ ]]; then
+            echo "::error::Invalid version input (expected strict SemVer with optional leading v)"
+            exit 1
+          fi
+          tag="v${semver}"
+          sing_box_rev="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/hiddify/hiddify-core/contents/hiddify-sing-box?ref=${tag}" \
+            | jq -er '.sha')"
+          {
+            echo "semver=${semver}"
+            echo "tag=${tag}"
+            echo "sing_box_rev=${sing_box_rev}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout workflow assets
+        uses: actions/checkout@v7
+        with:
+          path: workspace
+          persist-credentials: false
+
+      - name: Checkout hiddify-sing-box
+        uses: actions/checkout@v7
+        with:
+          repository: hiddify/hiddify-sing-box
+          ref: ${{ steps.resolve.outputs.sing_box_rev }}
+          path: hiddify-sing-box
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch hiddify-sing-box submodules
+        shell: bash
+        working-directory: hiddify-sing-box
+        run: git submodule update --init --recursive --depth 1 --jobs 4
+
+      - name: Resolve upstream sing-box base version
+        id: core_version
+        shell: bash
+        working-directory: hiddify-sing-box
+        env:
+          SEMVER: ${{ steps.resolve.outputs.semver }}
+        run: |
+          set -euo pipefail
+          cleanup_tags() {
+            git tag -l 'upstream-v*' | xargs -r git tag -d >/dev/null || true
+          }
+          trap cleanup_tags EXIT
+          git fetch --no-recurse-submodules --no-tags https://github.com/SagerNet/sing-box.git 'refs/tags/v*:refs/tags/upstream-v*'
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          stage_order = {"dev": 0, "alpha": 1, "beta": 2, "rc": 3}
+          pattern = re.compile(r"^upstream-v(\d+)\.(\d+)\.(\d+)(?:-(dev|alpha|beta|rc)\.(\d+))?$")
+          def sort_key(parsed):
+              major, minor, patch, stage, num = parsed
+              if not stage:
+                  return (major, minor, patch, 1, 0, 0)
+              return (major, minor, patch, 0, stage_order[stage], num)
+
+          tags = subprocess.check_output(["git", "tag", "--merged", "HEAD", "upstream-v*"], text=True).splitlines()
+          candidates = []
+          for tag in tags:
+              match = pattern.match(tag.strip())
+              if match:
+                  major, minor, patch, stage, num = match.groups()
+                  candidates.append((int(major), int(minor), int(patch), stage or "", int(num) if num else 0))
+          if not candidates:
+              raise RuntimeError("No matching upstream SagerNet/sing-box ancestor tag found")
+
+          major, minor, patch, stage, num = max(candidates, key=sort_key)
+          core_base_version = f"{major}.{minor}.{patch}-{stage}.{num}" if stage else f"{major}.{minor}.{patch}"
+          core_version = f"{core_base_version}-hiddify-{os.environ['SEMVER']}"
+          print(f"Resolved core version: {core_version}")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as github_output:
+              github_output.write(f"core_base_version={core_base_version}\ncore_version={core_version}\n")
+          PY
+
+      - name: Checkout sing-box-for-windows
+        uses: actions/checkout@v7
+        with:
+          repository: SagerNet/sing-box-for-windows
+          ref: dev
+          path: sing-box-for-windows
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select compatible SFW revision
+        shell: bash
+        working-directory: sing-box-for-windows
+        env:
+          CORE_BASE_VERSION: ${{ steps.core_version.outputs.core_base_version }}
+        run: |
+          set -euo pipefail
+          sfw_rev="$(python ../workspace/assets/hiddify-sing-box/prepare_sfw.py select-rev)"
+          echo "Selected SFW revision: ${sfw_rev}"
+          git checkout --detach "$sfw_rev"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: hiddify-sing-box/go.mod
+          cache-dependency-path: hiddify-sing-box/go.sum
+          check-latest: true
+
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Prepare SFW and patch hiddify-sing-box
+        id: sfw
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          SEMVER: ${{ steps.resolve.outputs.semver }}
+          CORE_BASE_VERSION: ${{ steps.core_version.outputs.core_base_version }}
+        run: |
+          set -euo pipefail
+          (
+            cd sing-box-for-windows
+            python ../workspace/assets/hiddify-sing-box/prepare_sfw.py prepare
+          )
+          app_version="$(grep '^app_version=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
+          (
+            cd hiddify-sing-box
+            git tag -f "v${app_version}"
+            python ../workspace/assets/hiddify-sing-box/patch_hiddify_sing_box.py --platform windows
+          )
+
+      - name: Build SagerNet.Libbox and stage win-x64 native assets
+        shell: bash
+        working-directory: hiddify-sing-box
+        env:
+          APP_VERSION: ${{ steps.sfw.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          for mingw_bin in /c/mingw64/bin /c/msys64/mingw64/bin; do
+            if [ -d "$mingw_bin" ]; then
+              export PATH="${mingw_bin}:${PATH}"
+              break
+            fi
+          done
+          gcc --version
+
+          mkdir -p ../sing-box-for-windows/build
+          out_win="$(cd ../sing-box-for-windows/build && pwd -W)"
+          go tool sing-ffi build experimental/libbox/ffi.json \
+            --platform windows \
+            --target windows/amd64 \
+            --set "VERSION=${APP_VERSION}" \
+            --set "OUT=${out_win}"
+          test -s ../sing-box-for-windows/build/nuget/SagerNet.Libbox.0.0.0-local.nupkg
+
+          dst="../sing-box-for-windows/build/native/win-x64"
+          mkdir -p "${dst}/licenses"
+
+          cronet_dir="$(go list -tags with_purego -f '{{.Dir}}' github.com/sagernet/cronet-go/lib/windows_amd64)"
+          cp -f "${cronet_dir}/libcronet.dll" "${dst}/"
+          cp -f "${cronet_dir}/LICENSE" "${dst}/licenses/cronet.txt"
+
+          wintun_dir="$(go list -f '{{.Module.Dir}}' github.com/sagernet/sing-tun)"
+          cp -f "${wintun_dir}/internal/wintun/amd64/wintun.dll" "${dst}/"
+          if [ -f "${wintun_dir}/internal/wintun/LICENSE.txt" ]; then
+            cp -f "${wintun_dir}/internal/wintun/LICENSE.txt" "${dst}/licenses/wintun.txt"
+          elif [ -f "${wintun_dir}/LICENSE" ]; then
+            cp -f "${wintun_dir}/LICENSE" "${dst}/licenses/wintun.txt"
+          fi
+
+          usbip_dir="$(go list -f '{{.Module.Dir}}' github.com/sagernet/sing-usbip/driverassets)"
+          for driver in vboxusb usbipvhci; do
+            src="${usbip_dir}/internal/${driver}/assets/amd64"
+            cp -f "${src}/"*.sys "${src}/"*.inf "${src}/"*.cat "${dst}/"
+          done
+          cp -f "${usbip_dir}/internal/vboxusb/assets/amd64/"*.license "${dst}/licenses/"
+          cp -f "${usbip_dir}/internal/usbipvhci/assets/LICENSE.txt" "${dst}/licenses/usbip-win2.txt"
+
+          cp -f common/windivert/assets/WinDivert64.sys "${dst}/"
+          cp -f common/windivert/assets/LICENSE.txt "${dst}/licenses/WinDivert.txt"
+
+      - name: Configure Release Signing
+        shell: bash
+        env:
+          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
+          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+          SIGNING_JKS_B64: ${{ secrets.OPENEUICC_SIGNING_KEY_JKS }}
+          SIGNING_CFG_B64: ${{ secrets.OPENEUICC_SIGNING_CONFIG }}
+        run: |
+          set -euo pipefail
+          temp_unix="$(cygpath -u "$RUNNER_TEMP")"
+          pfx_path="${temp_unix}/signing.pfx"
+          if [ -n "$WINDOWS_SIGNING_PFX" ]; then
+            printf '%s\n' "$WINDOWS_SIGNING_PFX" | base64 -d > "$pfx_path"
+            pfx_password="$WINDOWS_SIGNING_PASSWORD"
+          else
+            if [ -z "$SIGNING_JKS_B64" ]; then
+              echo "::error::Neither WINDOWS_SIGNING_PFX nor OPENEUICC_SIGNING_KEY_JKS secret is configured"
+              exit 1
+            fi
+            cert_pem="${temp_unix}/signing-cert.pem"
+            key_pem="${temp_unix}/signing-key.pem"
+            cert_pem_go="$(cygpath -m "$cert_pem")"
+            key_pem_go="$(cygpath -m "$key_pem")"
+            (
+              export SIGNING_SEED="${SIGNING_JKS_B64}:${SIGNING_CFG_B64}"
+              go run ./workspace/assets/hiddify-sing-box/gen_windows_cert.go -cert "$cert_pem_go" -key "$key_pem_go"
+            )
+            pfx_password="$(openssl rand -hex 32)"
+            PFX_PASS="$pfx_password" openssl pkcs12 -export \
+              -out "$pfx_path" \
+              -inkey "$key_pem" \
+              -in "$cert_pem" \
+              -passout env:PFX_PASS
+            rm -f "$cert_pem" "$key_pem"
+          fi
+          pfx_win="$(cygpath -w "$pfx_path")"
+          PFX_WIN="$pfx_win" PFX_PASSWORD="$pfx_password" python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          Path("sing-box-for-windows/signing.local.json").write_text(
+              json.dumps(
+                  {
+                      "windows": {
+                          "certificateFile": os.environ["PFX_WIN"],
+                          "certificatePassword": os.environ["PFX_PASSWORD"],
+                      }
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Build Signed win-x64 SFW Installer
+        shell: bash
+        working-directory: sing-box-for-windows
+        env:
+          APP_VERSION: ${{ steps.sfw.outputs.app_version }}
+          FILE_VERSION: ${{ steps.sfw.outputs.file_version }}
+          INSTALLER_PATH: build/SFW-${{ steps.sfw.outputs.app_version }}-x64.exe
+        run: |
+          set -euo pipefail
+          export PATH="/c/Program Files (x86)/NSIS:${PATH}"
+          if ! command -v makensis >/dev/null 2>&1; then
+            choco install nsis -y --no-progress
+            export PATH="/c/Program Files (x86)/NSIS:${PATH}"
+          fi
+          powershell.exe -NoProfile -File ./Build.ps1 -Architecture x64 -Version "${APP_VERSION}"
+          dotnet build Installer/Support/InstallerSupport.csproj -c Release -o build/installer
+          size_kb="$(du -sk build/SFW-win-x64 | cut -f1)"
+          makensis -V2 -INPUTCHARSET UTF8 \
+            -DARCH=x64 \
+            -DVERSION="${APP_VERSION}" \
+            -DFILE_VERSION="${FILE_VERSION}" \
+            -DSIZE_KB="${size_kb}" \
+            Installer/SFW.nsi
+          installer_path="build/SFW-${APP_VERSION}-x64.exe"
+          test -s "$installer_path"
+          cat > "$RUNNER_TEMP/verify-sig.ps1" <<'PS1'
+          $ErrorActionPreference = "Stop"
+          $svc = Get-AuthenticodeSignature -LiteralPath "build/SFW-win-x64/SFW.Service.exe"
+          $inst = Get-AuthenticodeSignature -LiteralPath $env:INSTALLER_PATH
+          foreach ($entry in @(@("SFW.Service.exe", $svc), @($env:INSTALLER_PATH, $inst))) {
+            $name, $sig = $entry
+            if ($null -eq $sig.SignerCertificate) { throw "$name has no signer certificate (status: $($sig.Status))" }
+            if ($sig.Status -notin @("Valid", "UnknownError")) { throw "$name has invalid signature status: $($sig.Status)" }
+          }
+          if ($svc.SignerCertificate.Thumbprint -ne $inst.SignerCertificate.Thumbprint) {
+            throw "Signer thumbprint mismatch: service=$($svc.SignerCertificate.Thumbprint) installer=$($inst.SignerCertificate.Thumbprint)"
+          }
+          Write-Host "Verified matching Authenticode signer: $($svc.SignerCertificate.Thumbprint)"
+          PS1
+          powershell.exe -NoProfile -File "$(cygpath -w "$RUNNER_TEMP/verify-sig.ps1")"
+          rm -f "$RUNNER_TEMP/verify-sig.ps1"
+
+      - name: Build sing-box binary (windows/amd64)
+        shell: bash
+        working-directory: hiddify-sing-box
+        env:
+          CGO_ENABLED: "1"
+          GOOS: windows
+          GOARCH: amd64
+          CORE_VERSION: ${{ steps.core_version.outputs.core_version }}
+        run: |
+          set -euo pipefail
+          for mingw_bin in /c/mingw64/bin /c/msys64/mingw64/bin; do
+            if [ -d "$mingw_bin" ]; then
+              export PATH="${mingw_bin}:${PATH}"
+              break
+            fi
+          done
+          cli_tags="$(python - <<'PY'
+          from pathlib import Path
+
+          win_tags_path = Path("release/DEFAULT_BUILD_TAGS_WINDOWS")
+          if win_tags_path.is_file():
+              tags = [tag.strip() for tag in win_tags_path.read_text().split(",") if tag.strip()]
+          else:
+              tags = [tag.strip() for tag in Path("release/DEFAULT_BUILD_TAGS").read_text().split(",") if tag.strip()]
+              if "with_purego" not in tags:
+                  tags.append("with_purego")
+          extra_tags = [
+              "with_gvisor",
+              "with_ccm",
+              "with_ocm",
+              "with_grpc",
+              "with_awg",
+              "with_masque",
+              "with_kcp",
+              "with_sudoku",
+              "with_shadowquic",
+              "with_bond",
+              "with_call",
+              "with_xdrive",
+              "with_v2ray_api",
+              "with_conntrack",
+              "with_external_windivert",
+          ]
+          for tag in extra_tags:
+              if tag not in tags:
+                  tags.append(tag)
+          print(",".join(tags))
+          PY
+          )"
+          ldflags_shared="$(cat release/LDFLAGS)"
+          dir_name="sing-box-${CORE_VERSION}-windows-amd64"
+          rm -rf dist
+          mkdir -p "dist/${dir_name}"
+          go build -v -trimpath \
+            -tags "${cli_tags}" \
+            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${CORE_VERSION}' ${ldflags_shared} -s -w -buildid=" \
+            -o "dist/${dir_name}/sing-box.exe" \
+            ./cmd/sing-box
+          test -s "dist/${dir_name}/sing-box.exe"
+          powershell.exe -NoProfile -File ../sing-box-for-windows/Sign.ps1 "dist/${dir_name}/sing-box.exe"
+          native_dir="../sing-box-for-windows/build/native/win-x64"
+          cp -f "${native_dir}/libcronet.dll" "${native_dir}/wintun.dll" "${native_dir}/WinDivert64.sys" "dist/${dir_name}/"
+          cp -f LICENSE "dist/${dir_name}/LICENSE"
+          (cd dist && 7z a -tzip "${dir_name}.zip" "${dir_name}")
+          rm -rf "dist/${dir_name}"
+          test -s "dist/${dir_name}.zip"
+
+      - name: Clean up signing files
+        if: always()
+        shell: bash
+        run: |
+          temp_unix="$(cygpath -u "$RUNNER_TEMP")"
+          rm -f sing-box-for-windows/signing.local.json "${temp_unix}/signing.pfx" "${temp_unix}/signing-cert.pem" "${temp_unix}/signing-key.pem"
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SFW-v${{ steps.sfw.outputs.app_version }}-x64
+          compression-level: 0
+          path: sing-box-for-windows/build/SFW-${{ steps.sfw.outputs.app_version }}-x64.exe
+
+      - name: Upload Binary Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sing-box-${{ steps.core_version.outputs.core_version }}-windows-amd64
+          compression-level: 0
+          path: hiddify-sing-box/dist/sing-box-${{ steps.core_version.outputs.core_version }}-windows-amd64.zip
+
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: sfw-v${{ steps.sfw.outputs.app_version }}
+          name: sing-box for Windows (v${{ steps.sfw.outputs.app_version }})
+          prerelease: ${{ contains(steps.resolve.outputs.semver, '-') }}
+          body: |
+            Signed `win-x64` build of [sing-box-for-windows](https://github.com/SagerNet/sing-box-for-windows) (${{ steps.sfw.outputs.sfw_version }}) and standalone `windows/amd64` `sing-box` binary (${{ steps.core_version.outputs.core_version }}), built from [hiddify-sing-box](https://github.com/hiddify/hiddify-sing-box) (${{ steps.resolve.outputs.semver }}).
+          files: |
+            sing-box-for-windows/build/SFW-${{ steps.sfw.outputs.app_version }}-x64.exe
+            hiddify-sing-box/dist/sing-box-${{ steps.core_version.outputs.core_version }}-windows-amd64.zip
+          fail_on_unmatched_files: true
