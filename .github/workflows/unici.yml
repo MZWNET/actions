@@ -1,0 +1,287 @@
+name: Deploy UniCI to Cloudflare Workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Commit or ref to deploy"
+        required: true
+        type: string
+        default: master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unici-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    env:
+      # cf CLI reads CF_SEND_TELEMETRY instead of wrangler telemetry config
+      CF_SEND_TELEMETRY: "false"
+      # Keep credentials and instance hostnames strictly in secrets because GitHub Actions prints non-secret vars in job env logs
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      # Repository secrets and variables are shared by every workflow here, hence the UNICI_ prefix
+      UNICI_WORKER_NAME: ${{ secrets.UNICI_WORKER_NAME || vars.UNICI_WORKER_NAME || 'unici' }}
+      UNICI_CUSTOM_DOMAIN: ${{ secrets.UNICI_CUSTOM_DOMAIN }}
+      UNICI_D1_NAME: ${{ secrets.UNICI_D1_NAME || vars.UNICI_D1_NAME || 'unici' }}
+      UNICI_D1_DATABASE_ID: ${{ secrets.UNICI_D1_DATABASE_ID || vars.UNICI_D1_DATABASE_ID }}
+      UNICI_CRON_SCHEDULE: ${{ secrets.UNICI_CRON_SCHEDULE || vars.UNICI_CRON_SCHEDULE || '* * * * *' }}
+      UNICI_LIBSQL_URL: ${{ secrets.UNICI_LIBSQL_URL }}
+      LIBSQL_URL: ${{ secrets.UNICI_LIBSQL_URL }}
+      LIBSQL_AUTH_TOKEN: ${{ secrets.UNICI_LIBSQL_AUTH_TOKEN }}
+      UNICI_PUBLIC_BASE_URL: ${{ secrets.UNICI_PUBLIC_BASE_URL }}
+      UNICI_ALLOWED_OWNERS: ${{ secrets.UNICI_ALLOWED_OWNERS || vars.UNICI_ALLOWED_OWNERS }}
+      UNICI_OIDC_ISSUER: ${{ secrets.UNICI_OIDC_ISSUER || vars.UNICI_OIDC_ISSUER }}
+      UNICI_CLAIM_SECRET: ${{ secrets.UNICI_CLAIM_SECRET }}
+      UNICI_GITHUB_WEBHOOK_SECRET: ${{ secrets.UNICI_GITHUB_WEBHOOK_SECRET }}
+      UNICI_GITHUB_APP_ID: ${{ secrets.UNICI_GITHUB_APP_ID || vars.UNICI_GITHUB_APP_ID }}
+      UNICI_GITHUB_APP_PRIVATE_KEY: ${{ secrets.UNICI_GITHUB_APP_PRIVATE_KEY }}
+      UNICI_GITHUB_INSTALLATION_ID: ${{ secrets.UNICI_GITHUB_INSTALLATION_ID || vars.UNICI_GITHUB_INSTALLATION_ID }}
+      UNICI_CACHES_JSON: ${{ secrets.UNICI_CACHES_JSON || vars.UNICI_CACHES_JSON }}
+      UNICI_PROVIDERS_JSON: ${{ secrets.UNICI_PROVIDERS_JSON || vars.UNICI_PROVIDERS_JSON }}
+      UNICI_SPINDLE_ENABLED: ${{ secrets.UNICI_SPINDLE_ENABLED || vars.UNICI_SPINDLE_ENABLED }}
+      UNICI_SPINDLE_HOSTNAME: ${{ secrets.UNICI_SPINDLE_HOSTNAME }}
+      UNICI_SPINDLE_DID: ${{ secrets.UNICI_SPINDLE_DID || vars.UNICI_SPINDLE_DID }}
+      UNICI_SPINDLE_PRIVATE_KEY_JWK: ${{ secrets.UNICI_SPINDLE_PRIVATE_KEY_JWK }}
+      UNICI_SPINDLE_ADMISSION: ${{ secrets.UNICI_SPINDLE_ADMISSION || vars.UNICI_SPINDLE_ADMISSION }}
+      UNICI_SPINDLE_ALLOWED_DIDS: ${{ secrets.UNICI_SPINDLE_ALLOWED_DIDS || vars.UNICI_SPINDLE_ALLOWED_DIDS }}
+      UNICI_SPINDLE_ADMIN_DIDS: ${{ secrets.UNICI_SPINDLE_ADMIN_DIDS || vars.UNICI_SPINDLE_ADMIN_DIDS }}
+      UNICI_JETSTREAM_URL: ${{ secrets.UNICI_JETSTREAM_URL || vars.UNICI_JETSTREAM_URL }}
+      UNICI_PLC_DIRECTORY_URL: ${{ secrets.UNICI_PLC_DIRECTORY_URL || vars.UNICI_PLC_DIRECTORY_URL }}
+      UNICI_EXTRA_SECRETS_JSON: ${{ secrets.UNICI_EXTRA_SECRETS_JSON }}
+
+    steps:
+      - name: Check Credentials
+        run: |
+          for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID UNICI_ALLOWED_OWNERS; do
+            if [ -z "${!var}" ]; then
+              echo "::error::$var cannot be empty."
+              exit 1
+            fi
+          done
+
+          if [ -n "$UNICI_LIBSQL_URL" ] && [ -n "$UNICI_D1_DATABASE_ID" ]; then
+            echo "::error::Configure either UNICI_LIBSQL_URL or UNICI_D1_DATABASE_ID, not both."
+            exit 1
+          fi
+
+          if [ -z "$UNICI_LIBSQL_URL" ] && [ -z "$UNICI_D1_DATABASE_ID" ]; then
+            echo "::error::Set either UNICI_LIBSQL_URL or UNICI_D1_DATABASE_ID."
+            exit 1
+          fi
+
+          FIRST_DOMAIN=""
+          if [ -n "$UNICI_CUSTOM_DOMAIN" ]; then
+            IFS=',' read -ra domains <<< "$UNICI_CUSTOM_DOMAIN"
+            for raw_domain in "${domains[@]}"; do
+              domain="${raw_domain#"${raw_domain%%[![:space:]]*}"}"
+              domain="${domain%"${domain##*[![:space:]]}"}"
+              [ -z "$domain" ] && continue
+              if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$domain"; then
+                echo "::error::UNICI_CUSTOM_DOMAIN entries must be bare hostnames (e.g. ci.example.com)."
+                exit 1
+              fi
+              echo "::add-mask::$domain"
+              if [ -z "$FIRST_DOMAIN" ]; then
+                FIRST_DOMAIN="$domain"
+              fi
+            done
+          else
+            echo "::warning::UNICI_CUSTOM_DOMAIN is not set; ensure UNICI_PUBLIC_BASE_URL matches the deployed URL."
+          fi
+
+          if [ -z "$UNICI_PUBLIC_BASE_URL" ] && [ -n "$FIRST_DOMAIN" ]; then
+            UNICI_PUBLIC_BASE_URL="https://$FIRST_DOMAIN"
+            echo "UNICI_PUBLIC_BASE_URL=$UNICI_PUBLIC_BASE_URL" >> "$GITHUB_ENV"
+          fi
+
+          if [ -z "$UNICI_PUBLIC_BASE_URL" ]; then
+            echo "::error::UNICI_PUBLIC_BASE_URL cannot be empty when UNICI_CUSTOM_DOMAIN is unset."
+            exit 1
+          fi
+
+          if ! grep -qE '^https://[^/@?#[:space:]]+$' <<< "$UNICI_PUBLIC_BASE_URL"; then
+            echo "::error::UNICI_PUBLIC_BASE_URL must be an https:// origin URL without a path, credentials, query, or fragment (e.g. https://ci.example.com)."
+            exit 1
+          fi
+          echo "::add-mask::$UNICI_PUBLIC_BASE_URL"
+
+          spindle_flag="${UNICI_SPINDLE_ENABLED,,}"
+          if { [ "$spindle_flag" = "true" ] || [ "$spindle_flag" = "1" ] || [ "$spindle_flag" = "yes" ]; } && [ -z "$UNICI_SPINDLE_HOSTNAME" ] && [ -n "$FIRST_DOMAIN" ]; then
+            UNICI_SPINDLE_HOSTNAME="$FIRST_DOMAIN"
+            echo "UNICI_SPINDLE_HOSTNAME=$UNICI_SPINDLE_HOSTNAME" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$UNICI_SPINDLE_HOSTNAME" ]; then
+            echo "::add-mask::$UNICI_SPINDLE_HOSTNAME"
+          fi
+
+          trimmed_owners="${UNICI_ALLOWED_OWNERS#"${UNICI_ALLOWED_OWNERS%%[![:space:]]*}"}"
+          trimmed_owners="${trimmed_owners%"${trimmed_owners##*[![:space:]]}"}"
+          if [[ "$trimmed_owners" == \[* ]]; then
+            if ! jq -se 'length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0 and . != "." and . != ".." and (contains("/") | not) and (contains("\\") | not) and (explode | all(. > 32 and . != 127)))))' <<< "$trimmed_owners" > /dev/null 2>&1; then
+              echo "::error::UNICI_ALLOWED_OWNERS JSON array must contain valid non-empty owner names."
+              exit 1
+            fi
+          else
+            if [[ "$trimmed_owners" == *, ]]; then
+              echo "::error::UNICI_ALLOWED_OWNERS must not have a trailing comma."
+              exit 1
+            fi
+            IFS=',' read -ra owners <<< "$trimmed_owners"
+            owner_count=0
+            for raw_owner in "${owners[@]}"; do
+              owner="${raw_owner#"${raw_owner%%[![:space:]]*}"}"
+              owner="${owner%"${owner##*[![:space:]]}"}"
+              if [ -z "$owner" ] || [ "$owner" = "." ] || [ "$owner" = ".." ] || [[ "$owner" == */* ]] || [[ "$owner" == *\\* ]] || [[ "$owner" =~ [[:cntrl:][:space:]] ]]; then
+                echo "::error::UNICI_ALLOWED_OWNERS entries must be valid non-empty owner names."
+                exit 1
+              fi
+              owner_count=$((owner_count + 1))
+            done
+            if [ "$owner_count" -eq 0 ]; then
+              echo "::error::UNICI_ALLOWED_OWNERS must contain at least one owner."
+              exit 1
+            fi
+          fi
+
+          if [ -n "$UNICI_EXTRA_SECRETS_JSON" ]; then
+            if ! jq -se 'length == 1 and (.[0] | type == "object" and all(to_entries[]; (.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) and (.key as $k | ["LIBSQL_URL", "LIBSQL_AUTH_TOKEN", "UNICI_DB_KIND", "UNICI_SQLITE_PATH", "UNICI_LIBSQL_URL", "UNICI_D1_NAME", "UNICI_D1_DATABASE_ID"] | index($k) | not) and (.value | type == "string")))' <<< "$UNICI_EXTRA_SECRETS_JSON" > /dev/null 2>&1; then
+              echo "::error::UNICI_EXTRA_SECRETS_JSON must be a single JSON object mapping non-reserved env var names to string values."
+              exit 1
+            fi
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: LiteUni/unici
+          ref: ${{ inputs.version }}
+
+      - name: Ensure Custom Domain Support in Checked-Out Config
+        run: |
+          if [ -n "$UNICI_CUSTOM_DOMAIN" ] && ! grep -qF 'UNICI_CUSTOM_DOMAIN' cloudflare.config.ts; then
+            echo "::error::Checked-out cloudflare.config.ts does not handle UNICI_CUSTOM_DOMAIN; deploy a ref that includes custom domain binding support."
+            exit 1
+          fi
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "pnpm"
+
+      - name: Install Deps
+        env:
+          # nvchecker fires before pnpm's default one-day release age would let the new version in
+          PNPM_CONFIG_MINIMUM_RELEASE_AGE: 0
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Apply Migrations
+        run: |
+          if [ -n "$UNICI_LIBSQL_URL" ]; then
+            node src/cli/index.ts migrate
+          else
+            pnpm exec cf d1 migrations apply "$UNICI_D1_DATABASE_ID"
+          fi
+
+      - name: Deploy
+        id: deploy
+        run: |
+          umask 077
+          SECRETS_FILE="$RUNNER_TEMP/unici-secrets.json"
+          DEPLOY_LOG="$RUNNER_TEMP/deploy.log"
+          trap 'rm -f "$SECRETS_FILE" "$DEPLOY_LOG"' EXIT
+          OPTIONAL_SECRETS=(UNICI_CLAIM_SECRET UNICI_GITHUB_WEBHOOK_SECRET UNICI_GITHUB_APP_PRIVATE_KEY)
+          if [ -n "$UNICI_LIBSQL_URL" ]; then
+            OPTIONAL_SECRETS=(LIBSQL_AUTH_TOKEN "${OPTIONAL_SECRETS[@]}")
+          fi
+
+          for secret in "${OPTIONAL_SECRETS[@]}"; do
+            if [ -z "${!secret}" ]; then
+              echo "::warning::$secret is not set, skipping."
+            fi
+          done
+
+          if ! jq -n '
+            env as $e
+            | (($e.UNICI_EXTRA_SECRETS_JSON // "") | if . == "" then {} else fromjson end)
+            + ([
+              "LIBSQL_URL",
+              "LIBSQL_AUTH_TOKEN",
+              "UNICI_PUBLIC_BASE_URL",
+              "UNICI_ALLOWED_OWNERS",
+              "UNICI_OIDC_ISSUER",
+              "UNICI_CLAIM_SECRET",
+              "UNICI_GITHUB_WEBHOOK_SECRET",
+              "UNICI_GITHUB_APP_ID",
+              "UNICI_GITHUB_APP_PRIVATE_KEY",
+              "UNICI_GITHUB_INSTALLATION_ID",
+              "UNICI_CACHES_JSON",
+              "UNICI_PROVIDERS_JSON",
+              "UNICI_SPINDLE_ENABLED",
+              "UNICI_SPINDLE_HOSTNAME",
+              "UNICI_SPINDLE_DID",
+              "UNICI_SPINDLE_PRIVATE_KEY_JWK",
+              "UNICI_SPINDLE_ADMISSION",
+              "UNICI_SPINDLE_ALLOWED_DIDS",
+              "UNICI_SPINDLE_ADMIN_DIDS",
+              "UNICI_JETSTREAM_URL",
+              "UNICI_PLC_DIRECTORY_URL"
+            ]
+            | reduce .[] as $k ({}; if ($e[$k] // "") != "" then . + {($k): $e[$k]} else . end))
+          ' > "$SECRETS_FILE" 2>/dev/null; then
+            echo "::error::Failed to generate secrets payload."
+            exit 1
+          fi
+
+          set +e
+          NO_COLOR=1 pnpm exec cf deploy --force --secrets-file "$SECRETS_FILE" > "$DEPLOY_LOG" 2>&1
+          DEPLOY_EXIT_CODE=$?
+          rm -f "$SECRETS_FILE"
+          set -e
+
+          # This repository is public, and cf truncates >40-char binding values with "...", which breaks GitHub Actions exact-string secret masking
+          sed_args=(
+            -e 's#(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev#(***)#gI'
+            -e 's#(env\.[A-Za-z_][A-Za-z0-9_]*)[[:space:]]+\(".*"\)#\1 ("***")#g'
+          )
+          if [ -n "$UNICI_CUSTOM_DOMAIN" ]; then
+            IFS=',' read -ra domains <<< "$UNICI_CUSTOM_DOMAIN"
+            for raw_domain in "${domains[@]}"; do
+              domain="${raw_domain#"${raw_domain%%[![:space:]]*}"}"
+              domain="${domain%"${domain##*[![:space:]]}"}"
+              [ -z "$domain" ] && continue
+              escaped_domain="${domain//./\\.}"
+              sed_args+=(-e "s#${escaped_domain}#(***)#gI")
+            done
+          fi
+          sed -E "${sed_args[@]}" "$DEPLOY_LOG"
+
+          WORKER_HOST=$(grep -oE '[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev' "$DEPLOY_LOG" | head -n 1 || true)
+          rm -f "$DEPLOY_LOG"
+
+          if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
+            echo "::error::cf deploy failed"
+            exit 1
+          fi
+
+          WORKER_URL="${WORKER_HOST:+https://$WORKER_HOST}"
+
+          if [ -n "$WORKER_HOST" ]; then
+            echo "::add-mask::$WORKER_HOST"
+            echo "::add-mask::$WORKER_URL"
+          fi
+
+          echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"

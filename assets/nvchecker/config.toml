@@ -63,6 +63,11 @@ use_latest_release = true
 source = "npm"
 npm = "twikoo-netlify"
 
+[unici]
+source = "github"
+github = "LiteUni/unici"
+branch = "master"
+
 [uptarn]
 source = "github"
 github = "so1ve/uptarn"
