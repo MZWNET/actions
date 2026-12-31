@@ -17,12 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-            name: macOS-arm64
-          - platform: macos-26-intel
-            target: x86_64-apple-darwin
-            name: macOS-x64
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             name: Windows-x64
@@ -31,8 +25,19 @@ jobs:
             name: Linux-x64
 
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
+      - name: Start unici reporting
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: LiteUni/unici@master
+        with:
+          server: https://ci.service.mzwing.eu.org
+          mode: job
+          job-name: build-${{ matrix.name }}
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -95,9 +100,101 @@ jobs:
           name: kiro-rs-${{ inputs.version }}-${{ matrix.name }}
           path: dist/*
 
+      - name: Record unici job status
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: LiteUni/unici/status@master
+        with:
+          status: ${{ job.status }}
+
+  # Linking requires Apple Security/SystemConfiguration/CoreFoundation frameworks, so compile both Darwin targets on one macOS runner
+  build-macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Start unici reporting
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: LiteUni/unici@master
+        with:
+          server: https://ci.service.mzwing.eu.org
+          mode: job
+          job-name: build-macos
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: hank9999/kiro.rs
+          submodules: recursive
+          ref: ${{ inputs.version }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: latest
+          check-latest: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Install admin-ui Dependencies
+        working-directory: admin-ui
+        run: pnpm install
+
+      - name: Build admin-ui
+        working-directory: admin-ui
+        run: pnpm build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-cache-macos"
+          cache-on-failure: true
+
+      - name: Build app (aarch64-apple-darwin)
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Build app (x86_64-apple-darwin)
+        run: cargo build --release --target x86_64-apple-darwin
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist-arm64 dist-x64
+          cp target/aarch64-apple-darwin/release/kiro-rs dist-arm64/
+          (cd dist-arm64 && 7z a "kiro-rs-${{ inputs.version }}-aarch64-apple-darwin.zip" kiro-rs && rm kiro-rs)
+          cp target/x86_64-apple-darwin/release/kiro-rs dist-x64/
+          (cd dist-x64 && 7z a "kiro-rs-${{ inputs.version }}-x86_64-apple-darwin.zip" kiro-rs && rm kiro-rs)
+
+      - name: Upload macOS arm64 build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kiro-rs-${{ inputs.version }}-macOS-arm64
+          path: dist-arm64/*
+
+      - name: Upload macOS x64 build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kiro-rs-${{ inputs.version }}-macOS-x64
+          path: dist-x64/*
+
+      - name: Record unici job status
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: LiteUni/unici/status@master
+        with:
+          status: ${{ job.status }}
+
   release:
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, build-macos]
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v8

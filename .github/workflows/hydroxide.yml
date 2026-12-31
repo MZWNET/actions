@@ -17,13 +17,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: ubuntu-latest
             goos: darwin
             goarch: arm64
             name: macOS-arm64
             zip_name: macos-arm64
             ext: ""
-          - platform: macos-26-intel
+          - platform: ubuntu-latest
             goos: darwin
             goarch: amd64
             name: macOS-x64
@@ -43,8 +43,19 @@ jobs:
             ext: ""
 
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
+      - name: Start unici reporting
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: LiteUni/unici@master
+        with:
+          server: https://ci.service.mzwing.eu.org
+          mode: job
+          job-name: build-${{ matrix.name }}
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -79,6 +90,12 @@ jobs:
         with:
           name: hydroxide-${{ inputs.version }}-${{ matrix.name }}
           path: dist/*
+
+      - name: Record unici job status
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: LiteUni/unici/status@master
+        with:
+          status: ${{ job.status }}
 
   release:
     runs-on: ubuntu-latest

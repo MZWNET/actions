@@ -14,7 +14,18 @@ permissions:
 jobs:
   build-safari:
     runs-on: macos-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
+      - name: Start unici reporting
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: LiteUni/unici@master
+        with:
+          server: https://ci.service.mzwing.eu.org
+          mode: job
+          job-name: build-safari
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -88,3 +99,9 @@ jobs:
             This release contains the Safari extension Build of [BewlyCat](https://github.com/keleus/BewlyCat).
           files: extension-safari-macos/BewlyCat/build/Build/Products/Release/BewlyCat-${{ inputs.version }}.dmg
           fail_on_unmatched_files: true
+
+      - name: Record unici job status
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: LiteUni/unici/status@master
+        with:
+          status: ${{ job.status }}
