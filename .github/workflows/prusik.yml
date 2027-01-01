@@ -1,0 +1,472 @@
+name: Deploy Prusik to Cloudflare Workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version or ref"
+        required: true
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prusik-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    env:
+      # cf CLI reads CF_SEND_TELEMETRY instead of wrangler telemetry config
+      CF_SEND_TELEMETRY: "false"
+      # Keep credentials and private hostnames strictly in secrets because GitHub Actions prints non-secret vars in job env logs
+      CLOUDFLARE_API_TOKEN: ${{ secrets.PRUSIK_CLOUDFLARE_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRUSIK_CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      PRUSIK_DEPLOY_MODE: ${{ secrets.PRUSIK_DEPLOY_MODE || vars.PRUSIK_DEPLOY_MODE || 'containers' }}
+      PRUSIK_CUSTOM_DOMAIN: ${{ secrets.PRUSIK_CUSTOM_DOMAIN }}
+      PRUSIK_HOSTNAME: ${{ secrets.PRUSIK_HOSTNAME }}
+      PRUSIK_SERVICE_URL: ${{ secrets.PRUSIK_SERVICE_URL }}
+      PRUSIK_ADMINS: ${{ secrets.PRUSIK_ADMINS || vars.PRUSIK_ADMINS }}
+      PRUSIK_PLC_URL: ${{ secrets.PRUSIK_PLC_URL || vars.PRUSIK_PLC_URL || 'https://plc.directory' }}
+      PRUSIK_OBJECT_FORMAT: ${{ secrets.PRUSIK_OBJECT_FORMAT || vars.PRUSIK_OBJECT_FORMAT || 'sha1' }}
+      PRUSIK_OPEN_ADMISSION: ${{ secrets.PRUSIK_OPEN_ADMISSION || vars.PRUSIK_OPEN_ADMISSION || 'false' }}
+      PRUSIK_CRAWLERS: ${{ secrets.PRUSIK_CRAWLERS || vars.PRUSIK_CRAWLERS || 'https://index.tangled.network' }}
+      PRUSIK_TRUSTED_INDEXERS: ${{ secrets.PRUSIK_TRUSTED_INDEXERS || vars.PRUSIK_TRUSTED_INDEXERS || 'did:web:mirror.tangled.network' }}
+      PRUSIK_REGISTER_CRAWL: ${{ secrets.PRUSIK_REGISTER_CRAWL || vars.PRUSIK_REGISTER_CRAWL || 'true' }}
+      PRUSIK_CONTACT_EMAIL: ${{ secrets.PRUSIK_CONTACT_EMAIL }}
+      PRUSIK_PRIVACY_POLICY_URL: ${{ secrets.PRUSIK_PRIVACY_POLICY_URL }}
+      PRUSIK_TERMS_OF_SERVICE_URL: ${{ secrets.PRUSIK_TERMS_OF_SERVICE_URL }}
+      PRUSIK_QUOTA_REPO_BYTES: ${{ secrets.PRUSIK_QUOTA_REPO_BYTES || vars.PRUSIK_QUOTA_REPO_BYTES }}
+      PRUSIK_QUOTA_OWNER_BYTES: ${{ secrets.PRUSIK_QUOTA_OWNER_BYTES || vars.PRUSIK_QUOTA_OWNER_BYTES }}
+      PRUSIK_COMPUTE_OFFLOAD_URL: ${{ secrets.PRUSIK_COMPUTE_OFFLOAD_URL }}
+      PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES: ${{ secrets.PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES || vars.PRUSIK_COMPUTE_OFFLOAD_THRESHOLD_BYTES }}
+      PRUSIK_COMPUTE_POOL_SIZE: ${{ secrets.PRUSIK_COMPUTE_POOL_SIZE || vars.PRUSIK_COMPUTE_POOL_SIZE || '4' }}
+      PRUSIK_COMPACTION_MIN_L0_PACKS: ${{ secrets.PRUSIK_COMPACTION_MIN_L0_PACKS || vars.PRUSIK_COMPACTION_MIN_L0_PACKS }}
+      PRUSIK_COMPACTION_MAX_L0_BYTES: ${{ secrets.PRUSIK_COMPACTION_MAX_L0_BYTES || vars.PRUSIK_COMPACTION_MAX_L0_BYTES }}
+      PRUSIK_COMPACTION_RETIRE_GRACE_SECS: ${{ secrets.PRUSIK_COMPACTION_RETIRE_GRACE_SECS || vars.PRUSIK_COMPACTION_RETIRE_GRACE_SECS }}
+      PRUSIK_MAX_BODY_BYTES: ${{ secrets.PRUSIK_MAX_BODY_BYTES || vars.PRUSIK_MAX_BODY_BYTES }}
+      PRUSIK_HTTP_REQUEST_TIMEOUT_SECS: ${{ secrets.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS || vars.PRUSIK_HTTP_REQUEST_TIMEOUT_SECS }}
+      PRUSIK_SIGNING_KEY_HEX: ${{ secrets.PRUSIK_SIGNING_KEY_HEX }}
+      PRUSIK_COMPUTE_SECRET: ${{ secrets.PRUSIK_COMPUTE_SECRET }}
+      PRUSIK_ADMIN_SECRET: ${{ secrets.PRUSIK_ADMIN_SECRET }}
+      PRUSIK_SSH_GATEWAY_SECRET: ${{ secrets.PRUSIK_SSH_GATEWAY_SECRET }}
+      PRUSIK_S3_ACCOUNT_ID: ${{ secrets.PRUSIK_S3_ACCOUNT_ID || secrets.PRUSIK_CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      PRUSIK_S3_ACCESS_KEY_ID: ${{ secrets.PRUSIK_S3_ACCESS_KEY_ID }}
+      PRUSIK_S3_SECRET_ACCESS_KEY: ${{ secrets.PRUSIK_S3_SECRET_ACCESS_KEY }}
+      PRUSIK_S3_BUCKET: ${{ secrets.PRUSIK_S3_BUCKET || vars.PRUSIK_S3_BUCKET || 'prusik-objects' }}
+      PRUSIK_CONTAINER_IMAGE_REF: ${{ secrets.PRUSIK_CONTAINER_IMAGE_REF }}
+
+    steps:
+      - name: Check Credentials
+        run: |
+          for var in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID PRUSIK_SIGNING_KEY_HEX; do
+            if [ -z "${!var}" ]; then
+              echo "::error::$var cannot be empty."
+              exit 1
+            fi
+          done
+
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$PRUSIK_S3_ACCOUNT_ID" ]; then
+            echo "::add-mask::$PRUSIK_S3_ACCOUNT_ID"
+          fi
+
+          if ! grep -qE '^[0-9a-fA-F]{64}$' <<< "$PRUSIK_SIGNING_KEY_HEX"; then
+            echo "::error::PRUSIK_SIGNING_KEY_HEX must be a 64-character hex string (32 bytes)."
+            exit 1
+          fi
+
+          case "$PRUSIK_DEPLOY_MODE" in
+            containers | default) ;;
+            *)
+              echo "::error::PRUSIK_DEPLOY_MODE must be 'containers' or 'default'."
+              exit 1
+              ;;
+          esac
+
+          if [ "$PRUSIK_DEPLOY_MODE" = "containers" ]; then
+            for var in PRUSIK_COMPUTE_SECRET PRUSIK_S3_ACCOUNT_ID PRUSIK_S3_ACCESS_KEY_ID PRUSIK_S3_SECRET_ACCESS_KEY PRUSIK_S3_BUCKET; do
+              if [ -z "${!var}" ]; then
+                echo "::error::$var cannot be empty when PRUSIK_DEPLOY_MODE is 'containers'."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "$PRUSIK_S3_BUCKET" != "prusik-objects" ]; then
+            echo "::error::worker/cloudflare.config.ts binds R2 bucket 'prusik-objects'; PRUSIK_S3_BUCKET must be 'prusik-objects'."
+            exit 1
+          fi
+
+          case "$PRUSIK_OPEN_ADMISSION" in
+            true | false) ;;
+            *)
+              echo "::error::PRUSIK_OPEN_ADMISSION must be 'true' or 'false'."
+              exit 1
+              ;;
+          esac
+
+          if [ "$PRUSIK_OPEN_ADMISSION" = "false" ]; then
+            if [ -z "$PRUSIK_ADMINS" ]; then
+              echo "::error::PRUSIK_ADMINS cannot be empty when PRUSIK_OPEN_ADMISSION is 'false'."
+              exit 1
+            fi
+            IFS=',' read -ra admins <<< "$PRUSIK_ADMINS"
+            admin_count=0
+            for raw_admin in "${admins[@]}"; do
+              admin="${raw_admin#"${raw_admin%%[![:space:]]*}"}"
+              admin="${admin%"${admin##*[![:space:]]}"}"
+              [ -z "$admin" ] && continue
+              if [[ "$admin" != did:* ]] || [[ "$admin" =~ [[:space:]] ]]; then
+                echo "::error::PRUSIK_ADMINS entries must be valid DIDs starting with 'did:'."
+                exit 1
+              fi
+              admin_count=$((admin_count + 1))
+            done
+            if [ "$admin_count" -eq 0 ]; then
+              echo "::error::PRUSIK_ADMINS must contain at least one DID."
+              exit 1
+            fi
+          fi
+
+          FIRST_DOMAIN=""
+          VALID_DOMAINS=()
+          if [ -n "$PRUSIK_CUSTOM_DOMAIN" ]; then
+            IFS=',' read -ra domains <<< "$PRUSIK_CUSTOM_DOMAIN"
+            for raw_domain in "${domains[@]}"; do
+              domain="${raw_domain#"${raw_domain%%[![:space:]]*}"}"
+              domain="${domain%"${domain##*[![:space:]]}"}"
+              [ -z "$domain" ] && continue
+              if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$domain"; then
+                echo "::error::PRUSIK_CUSTOM_DOMAIN entries must be bare hostnames (e.g. git.example.com)."
+                exit 1
+              fi
+              echo "::add-mask::$domain"
+              VALID_DOMAINS+=("$domain")
+              if [ -z "$FIRST_DOMAIN" ]; then
+                FIRST_DOMAIN="$domain"
+              fi
+            done
+          else
+            echo "::warning::PRUSIK_CUSTOM_DOMAIN is not set; ensure PRUSIK_HOSTNAME and PRUSIK_SERVICE_URL match the deployed URL."
+          fi
+
+          PRUSIK_DOMAINS=""
+          if [ "${#VALID_DOMAINS[@]}" -gt 0 ]; then
+            PRUSIK_DOMAINS=$(IFS=','; echo "${VALID_DOMAINS[*]}")
+          fi
+
+          if [ -z "$PRUSIK_HOSTNAME" ] && [ -n "$FIRST_DOMAIN" ]; then
+            PRUSIK_HOSTNAME="$FIRST_DOMAIN"
+          fi
+          if [ -z "$PRUSIK_HOSTNAME" ]; then
+            echo "::error::PRUSIK_HOSTNAME cannot be empty when PRUSIK_CUSTOM_DOMAIN is unset."
+            exit 1
+          fi
+          if ! grep -qE '^[A-Za-z0-9.-]+$' <<< "$PRUSIK_HOSTNAME"; then
+            echo "::error::PRUSIK_HOSTNAME must be a bare hostname (e.g. git.example.com)."
+            exit 1
+          fi
+          echo "::add-mask::$PRUSIK_HOSTNAME"
+
+          while [[ "$PRUSIK_SERVICE_URL" == */ ]]; do
+            PRUSIK_SERVICE_URL="${PRUSIK_SERVICE_URL%/}"
+          done
+          if [ -z "$PRUSIK_SERVICE_URL" ]; then
+            PRUSIK_SERVICE_URL="https://$PRUSIK_HOSTNAME"
+          fi
+          if ! grep -qE '^https://[^/@?#[:space:]]+$' <<< "$PRUSIK_SERVICE_URL"; then
+            echo "::error::PRUSIK_SERVICE_URL must be an https:// origin URL without a path, credentials, query, or fragment."
+            exit 1
+          fi
+          echo "::add-mask::$PRUSIK_SERVICE_URL"
+
+          {
+            echo "PRUSIK_DOMAINS=$PRUSIK_DOMAINS"
+            echo "PRUSIK_HOSTNAME=$PRUSIK_HOSTNAME"
+            echo "PRUSIK_SERVICE_URL=$PRUSIK_SERVICE_URL"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: so1ve/prusik
+          ref: ${{ inputs.version }}
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust Build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "prusik-wasm"
+
+      - name: Resolve wasm-bindgen Version
+        id: wasm_bindgen
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/version = "|"/, ""); print; exit}' Cargo.lock)
+          if [ -z "$version" ]; then
+            echo "::error::Failed to resolve wasm-bindgen version from Cargo.lock."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-bindgen and just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm_bindgen.outputs.version }},just
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          set -euo pipefail
+          ver="version_133"
+          base="https://github.com/WebAssembly/binaryen/releases/download/${ver}"
+          tarball="binaryen-${ver}-x86_64-linux.tar.gz"
+          curl -fsSL -o "${RUNNER_TEMP}/${tarball}" "${base}/${tarball}"
+          curl -fsSL -o "${RUNNER_TEMP}/${tarball}.sha256" "${base}/${tarball}.sha256"
+          (cd "${RUNNER_TEMP}" && sha256sum -c "${tarball}.sha256")
+          mkdir -p "${RUNNER_TEMP}/binaryen"
+          tar -xzf "${RUNNER_TEMP}/${tarball}" -C "${RUNNER_TEMP}/binaryen" --strip-components=1
+          echo "${RUNNER_TEMP}/binaryen/bin" >> "${GITHUB_PATH}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "pnpm"
+          cache-dependency-path: "**/pnpm-lock.yaml"
+
+      - name: Build prusik-wasm
+        run: just build-wasm
+
+      - name: Install Web and Worker Dependencies
+        env:
+          # nvchecker fires before pnpm's default one-day release age would let the new version in
+          PNPM_CONFIG_MINIMUM_RELEASE_AGE: 0
+        run: |
+          if [ -f web/package.json ]; then
+            pnpm --dir web install --frozen-lockfile
+          else
+            echo "No web/package.json in checked-out ref; skipping web UI install."
+          fi
+          pnpm --dir worker install --frozen-lockfile
+
+      - name: Build Web UI
+        run: |
+          if [ -f web/package.json ]; then
+            pnpm --dir web run build
+            test -f web/build/index.html
+          else
+            echo "No web/package.json in checked-out ref; skipping web UI build."
+          fi
+
+      - name: Setup R2 Bucket & Lifecycle
+        run: |
+          umask 077
+          GET_LOG="$RUNNER_TEMP/r2-get.log"
+          trap 'rm -f "$GET_LOG"' EXIT
+
+          # worker/cloudflare.config.ts binds OBJECTS to the fixed bucket name "prusik-objects"
+          BUCKET="prusik-objects"
+          set +e
+          NO_COLOR=1 pnpm --dir worker exec cf r2 buckets get "$BUCKET" > "$GET_LOG" 2>&1
+          GET_EXIT=$?
+          set -e
+
+          if [ "$GET_EXIT" -ne 0 ]; then
+            if grep -qE '"code":[[:space:]]*10006|The specified bucket does not exist|"status":[[:space:]]*404' "$GET_LOG"; then
+              echo "R2 bucket $BUCKET does not exist, creating it..."
+              pnpm --dir worker exec cf r2 buckets create --name "$BUCKET"
+            else
+              escaped_account_id=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | sed -e 's/[][\/.^$*+?{}()|#]/\\&/g')
+              sed -E "s#${escaped_account_id}#(***)#gI" "$GET_LOG"
+              echo "::error::Failed to inspect R2 bucket $BUCKET."
+              exit 1
+            fi
+          fi
+          pnpm --dir worker exec cf r2 buckets lifecycle replace "$BUCKET" --body:file "$GITHUB_WORKSPACE/deploy/r2-lifecycle.json" -f > /dev/null
+
+      - name: Prepare Container Image
+        if: env.PRUSIK_DEPLOY_MODE == 'containers' && env.PRUSIK_CONTAINER_IMAGE_REF == ''
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          umask 077
+          PUSH_LOG="$RUNNER_TEMP/containers-push.log"
+          trap 'rm -f "$PUSH_LOG"' EXIT
+
+          IMAGE_TAG="$(git rev-parse --short HEAD)"
+          if [[ "$INPUT_VERSION" =~ ^v[0-9] ]]; then
+            CANDIDATE="ghcr.io/so1ve/prusik:${INPUT_VERSION}"
+          else
+            CANDIDATE="ghcr.io/so1ve/prusik:sha-${IMAGE_TAG}"
+          fi
+
+          pulled=false
+          for delay in 5 15 0; do
+            if docker pull --platform linux/amd64 "$CANDIDATE"; then
+              pulled=true
+              break
+            fi
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
+            fi
+          done
+
+          if [ "$pulled" = "true" ]; then
+            docker tag "$CANDIDATE" "prusik:${IMAGE_TAG}"
+            set +e
+            NO_COLOR=1 pnpm --dir worker exec cf containers push -t "prusik:${IMAGE_TAG}" > "$PUSH_LOG" 2>&1
+            PUSH_EXIT=$?
+            set -e
+
+            escaped_account_id=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | sed -e 's/[][\/.^$*+?{}()|#]/\\&/g')
+            sed -E \
+              -e 's#registry\.cloudflare\.com/[^/[:space:]]+#registry.cloudflare.com/(***)#gI' \
+              -e "s#${escaped_account_id}#(***)#gI" \
+              "$PUSH_LOG"
+
+            if [ "$PUSH_EXIT" -eq 0 ]; then
+              IMAGE_REF="registry.cloudflare.com/${CLOUDFLARE_ACCOUNT_ID}/prusik:${IMAGE_TAG}"
+              echo "::add-mask::$IMAGE_REF"
+              echo "PRUSIK_CONTAINER_IMAGE_REF=$IMAGE_REF" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Failed to push prebuilt image; falling back to building Dockerfile during cf deploy."
+              docker rmi "prusik:${IMAGE_TAG}" "$CANDIDATE" > /dev/null 2>&1 || true
+            fi
+          else
+            echo "::warning::Prebuilt image not available after retries; falling back to building Dockerfile during cf deploy."
+          fi
+
+      - name: Deploy
+        id: deploy
+        run: |
+          umask 077
+          SECRETS_FILE="$RUNNER_TEMP/prusik-secrets.json"
+          DEPLOY_LOG="$RUNNER_TEMP/deploy.log"
+          trap 'rm -f "$SECRETS_FILE" "$DEPLOY_LOG"' EXIT
+
+          if ! jq -n '
+            env as $e
+            | [
+              "PRUSIK_SIGNING_KEY_HEX",
+              "PRUSIK_COMPUTE_SECRET",
+              "PRUSIK_ADMIN_SECRET",
+              "PRUSIK_SSH_GATEWAY_SECRET",
+              "PRUSIK_S3_ACCOUNT_ID",
+              "PRUSIK_S3_ACCESS_KEY_ID",
+              "PRUSIK_S3_SECRET_ACCESS_KEY",
+              "PRUSIK_S3_BUCKET",
+              "PRUSIK_PRIVACY_POLICY_URL",
+              "PRUSIK_TERMS_OF_SERVICE_URL"
+            ]
+            | reduce .[] as $k ({}; if ($e[$k] // "") != "" then . + {($k): $e[$k]} else . end)
+          ' > "$SECRETS_FILE" 2>/dev/null; then
+            echo "::error::Failed to generate secrets payload."
+            exit 1
+          fi
+
+          mode_args=()
+          if [ "$PRUSIK_DEPLOY_MODE" = "containers" ]; then
+            mode_args=(--mode containers --containers-rollout immediate)
+          fi
+
+          set +e
+          NO_COLOR=1 pnpm --dir worker exec cf deploy --force "${mode_args[@]}" --secrets-file "$SECRETS_FILE" > "$DEPLOY_LOG" 2>&1
+          DEPLOY_EXIT_CODE=$?
+          rm -f "$SECRETS_FILE"
+          set -e
+
+          # This repository is public, and cf truncates >40-char binding values with "...", which breaks GitHub Actions exact-string secret masking
+          escaped_account_id=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | sed -e 's/[][\/.^$*+?{}()|#]/\\&/g')
+          sed_args=(
+            -e 's#(https://)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev#(***)#gI'
+            -e 's#(env\.[A-Za-z_][A-Za-z0-9_]*)[[:space:]]+\(".*"\)#\1 ("***")#g'
+            -e 's#registry\.cloudflare\.com/[^/[:space:]]+#registry.cloudflare.com/(***)#gI'
+            -e "s#${escaped_account_id}#(***)#gI"
+          )
+          if [ -n "$PRUSIK_S3_ACCOUNT_ID" ] && [ "$PRUSIK_S3_ACCOUNT_ID" != "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            escaped_s3_account_id=$(printf '%s' "$PRUSIK_S3_ACCOUNT_ID" | sed -e 's/[][\/.^$*+?{}()|#]/\\&/g')
+            sed_args+=(-e "s#${escaped_s3_account_id}#(***)#gI")
+          fi
+          for raw_domain in ${PRUSIK_DOMAINS//,/ } "$PRUSIK_HOSTNAME"; do
+            [ -z "$raw_domain" ] && continue
+            escaped_domain=$(printf '%s' "$raw_domain" | sed -e 's/[][\/.^$*+?{}()|#]/\\&/g')
+            sed_args+=(-e "s#${escaped_domain}#(***)#gI")
+          done
+          sed -E "${sed_args[@]}" "$DEPLOY_LOG"
+
+          WORKER_HOST=$(grep -oE '[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.workers\.dev' "$DEPLOY_LOG" | head -n 1 || true)
+          rm -f "$DEPLOY_LOG"
+
+          if [ "$DEPLOY_EXIT_CODE" -ne 0 ]; then
+            echo "::error::cf deploy failed"
+            exit 1
+          fi
+
+          WORKER_URL="${WORKER_HOST:+https://$WORKER_HOST}"
+          if [ -n "$WORKER_HOST" ]; then
+            echo "::add-mask::$WORKER_HOST"
+            echo "::add-mask::$WORKER_URL"
+          fi
+          echo "worker_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Verify & Register Crawl
+        run: |
+          healthy=false
+          deadline=$((SECONDS + 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            remaining=$((deadline - SECONDS))
+            max_time=$((remaining < 10 ? remaining : 10))
+            if [ "$max_time" -lt 1 ]; then
+              break
+            fi
+            if curl -fsS --connect-timeout 5 --max-time "$max_time" "${PRUSIK_SERVICE_URL}/xrpc/_health" 2>/dev/null | jq -e '.version' > /dev/null 2>&1; then
+              healthy=true
+              break
+            fi
+            remaining=$((deadline - SECONDS))
+            if [ "$remaining" -le 0 ]; then
+              break
+            fi
+            sleep $((remaining < 5 ? remaining : 5))
+          done
+          if [ "$healthy" != "true" ]; then
+            echo "::error::Health check at /xrpc/_health did not succeed within 60s."
+            exit 1
+          fi
+
+          EXPECTED_DID="did:web:${PRUSIK_HOSTNAME}"
+          curl -fsS --connect-timeout 5 --max-time 10 "${PRUSIK_SERVICE_URL}/xrpc/org.tangled.knot.describeKnot" | jq -e --arg d "$EXPECTED_DID" '.did == $d' > /dev/null
+          curl -fsS --connect-timeout 5 --max-time 10 "${PRUSIK_SERVICE_URL}/.well-known/did.json" | jq -e --arg d "$EXPECTED_DID" '.id == $d' > /dev/null
+          echo "Verified /xrpc/_health, /xrpc/org.tangled.knot.describeKnot, and /.well-known/did.json."
+
+          if [ "${PRUSIK_REGISTER_CRAWL,,}" = "true" ] && [ -n "$PRUSIK_CRAWLERS" ]; then
+            payload=$(jq -n --arg h "$PRUSIK_HOSTNAME" '{hostname: $h}')
+            IFS=',' read -ra crawlers <<< "$PRUSIK_CRAWLERS"
+            for raw_crawler in "${crawlers[@]}"; do
+              crawler="${raw_crawler#"${raw_crawler%%[![:space:]]*}"}"
+              crawler="${crawler%"${crawler##*[![:space:]]}"}"
+              crawler="${crawler%/}"
+              [ -z "$crawler" ] && continue
+              if ! curl -fsS --connect-timeout 5 --max-time 15 -X POST "${crawler}/xrpc/com.atproto.sync.requestCrawl" \
+                -H "Content-Type: application/json" \
+                -d "$payload" > /dev/null 2>&1; then
+                echo "::warning::Failed to register crawl with ${crawler}."
+              else
+                echo "Requested crawl from ${crawler}."
+              fi
+            done
+          fi

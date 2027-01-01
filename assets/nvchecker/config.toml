@@ -49,6 +49,11 @@ gitea = "PeterCxy/OpenEUICC"
 host = "gitea.angry.im"
 use_max_tag = true
 
+[prusik]
+source = "github"
+github = "so1ve/prusik"
+use_latest_release = true
+
 [sfa-hiddify]
 source = "github"
 github = "hiddify/hiddify-core"

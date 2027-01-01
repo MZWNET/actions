@@ -8,18 +8,6 @@ parser = argparse.ArgumentParser(description="Patch hiddify-sing-box for SFA or 
 parser.add_argument("--platform", choices=("android", "windows"), default="android")
 args = parser.parse_args()
 
-# Hiddify v6.0.0 pinned a tailscale commit with a byte-vs-uint32 initiation type mismatch
-magicsock_go = Path("replace/tailscale/wgengine/magicsock/magicsock.go")
-if magicsock_go.is_file():
-    magicsock_raw = magicsock_go.read_text()
-    if "b[0] == device.MessageInitiationType" in magicsock_raw:
-        magicsock_go.write_text(
-            magicsock_raw.replace(
-                "b[0] == device.MessageInitiationType",
-                "binary.LittleEndian.Uint32(b) == device.DefaultMessageInitiationType",
-            )
-        )
-
 # Strip Hiddify-only SystemCertificates from PlatformInterface; Android loads system CAs natively
 platform_go = Path("experimental/libbox/platform.go")
 platform_raw = platform_go.read_text()
@@ -41,28 +29,6 @@ if re.search(r"^\s*SystemCertificates\(", platform_raw, re.M):
         raise RuntimeError(f"Failed to stub SystemCertificates in {service_go}")
     service_go.write_text(service_text)
 
-# SFA rebased dev onto main after adding ShellSession.stderrFD (upstream sing-box e08fe30a2e)
-ssh_shell_go = Path("experimental/libbox/ssh_shell.go")
-if ssh_shell_go.is_file():
-    ssh_shell_raw = ssh_shell_go.read_text()
-    if "StderrFD(" not in ssh_shell_raw:
-        ssh_shell_marker = "\tMasterFD() int32\n"
-        if ssh_shell_marker not in ssh_shell_raw:
-            raise RuntimeError(f"Expected MasterFD in {ssh_shell_go}")
-        ssh_shell_go.write_text(
-            ssh_shell_raw.replace(ssh_shell_marker, ssh_shell_marker + "\tStderrFD() int32\n", 1)
-        )
-
-        native_shell_go = Path("experimental/libbox/native_shell_session.go")
-        native_shell_raw = native_shell_go.read_text()
-        native_master_fn = "func (s *nativeShellSession) MasterFD() int32 {\n\treturn int32(s.shell.MasterFD())\n}\n"
-        if native_master_fn not in native_shell_raw:
-            raise RuntimeError(f"Expected MasterFD method in {native_shell_go}")
-        native_stderr_fn = "\nfunc (s *nativeShellSession) StderrFD() int32 {\n\treturn -1\n}\n"
-        native_shell_go.write_text(
-            native_shell_raw.replace(native_master_fn, native_master_fn + native_stderr_fn, 1)
-        )
-
 # Break recursive CommandServer -> platformHandler -> WriteMessage promotion loop on LevelMessageWriter
 platform_handler_go = Path("daemon/h_platform.go")
 if platform_handler_go.is_file():
@@ -79,24 +45,13 @@ if platform_handler_go.is_file():
             raise RuntimeError(f"Failed to patch {platform_handler_go}")
         platform_handler_go.write_text(handler_text)
 
-# Tailscale magicsock manages its own sockets; wireguard-go BindUpdate closes them without reopening
-handshake_rebind_go = Path("replace/wireguard-go/device/h_handshake_rebind.go")
-if handshake_rebind_go.is_file():
-    rebind_raw = handshake_rebind_go.read_text()
-    rebind_guard = "\tif _, ok := device.net.bind.(interface{ Rebind() }); ok {\n\t\treturn\n\t}\n"
-    if rebind_guard not in rebind_raw:
-        rebind_header = "func (peer *Peer) rebindAfterFailedHandshake(trigger string) {\n\tdevice := peer.device\n"
-        if rebind_header not in rebind_raw:
-            raise RuntimeError(f"Expected rebindAfterFailedHandshake header not found in {handshake_rebind_go}")
-        handshake_rebind_go.write_text(rebind_raw.replace(rebind_header, rebind_header + rebind_guard, 1))
-
 def replace_once(text: str, old: str, new: str, path: Path) -> str:
     count = text.count(old)
     if count != 1:
         raise RuntimeError(f"Expected 1 occurrence of anchor in {path}, found {count}: {old!r}")
     return text.replace(old, new, 1)
 
-# Gate /derp behind verify_client_endpoint readiness and remove the unauthenticated /bootstrap-dns proxy route
+# Gate /derp behind verify_client_endpoint readiness and disable the unauthenticated /bootstrap-dns proxy route
 derp_service_go = Path("service/derp/service.go")
 if derp_service_go.is_file():
     derp_text = derp_service_go.read_text()
@@ -104,8 +59,8 @@ if derp_service_go.is_file():
         if '"sync/atomic"' not in derp_text:
             derp_text = replace_once(
                 derp_text,
-                '\t"strings"\n',
-                '\t"strings"\n\t"sync/atomic"\n',
+                '\t"slices"\n',
+                '\t"slices"\n\t"sync/atomic"\n',
                 derp_service_go,
             )
         derp_text = replace_once(
@@ -116,20 +71,55 @@ if derp_service_go.is_file():
         )
         derp_text = replace_once(
             derp_text,
-            '\t\tderpHandler = addWebSocketSupport(server, derpHandler)\n\t\tderpMux.Handle("/derp", derpHandler)\n',
-            '\t\td.verifyReady.Store(len(d.verifyClientEndpoint) == 0)\n\t\tderpHandler = addWebSocketSupport(server, derpHandler)\n\t\tderpMux.Handle("/derp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tif !d.verifyReady.Load() {\n\t\t\t\thttp.Error(w, "DERP client verifier not ready", http.StatusServiceUnavailable)\n\t\t\t\treturn\n\t\t\t}\n\t\t\tderpHandler.ServeHTTP(w, r)\n\t\t}))\n',
-            derp_service_go,
-        )
-        derp_text = replace_once(
-            derp_text,
-            '\t\tderpMux.HandleFunc("/bootstrap-dns", tsweb.BrowserHeaderHandlerFunc(handleBootstrapDNS(d.ctx)))\n',
+            "\t\tdnsRouter := service.FromContext[adapter.DNSRouter](d.ctx)\n",
             "",
             derp_service_go,
         )
         derp_text = replace_once(
             derp_text,
-            "\t\t\td.server.SetVerifyClientLocalClient(endpoints)\n",
-            "\t\t\td.server.SetVerifyClientLocalClient(endpoints)\n\t\t\td.verifyReady.Store(true)\n",
+            "\t\t\tLookup: func(ctx context.Context, domain string) ([]netip.Addr, error) {\n"
+            "\t\t\t\treturn dnsRouter.Lookup(ctx, domain, adapter.DNSQueryOptions{})\n"
+            "\t\t\t},\n",
+            "",
+            derp_service_go,
+        )
+        derp_text = replace_once(
+            derp_text,
+            "\t\thttpServer := &http.Server{Handler: server.Handler()}\n",
+            "\t\td.verifyReady.Store(len(d.verifyClientEndpoint) == 0)\n"
+            "\t\tderpHandler := server.Handler()\n"
+            "\t\tderpMux := http.NewServeMux()\n"
+            '\t\tderpMux.Handle("/", derpHandler)\n'
+            '\t\tderpMux.Handle("/bootstrap-dns", http.NotFoundHandler())\n'
+            '\t\tderpMux.Handle("/derp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n'
+            "\t\t\tif !d.verifyReady.Load() {\n"
+            '\t\t\t\thttp.Error(w, "DERP client verifier not ready", http.StatusServiceUnavailable)\n'
+            "\t\t\t\treturn\n"
+            "\t\t\t}\n"
+            "\t\t\tderpHandler.ServeHTTP(w, r)\n"
+            "\t\t}))\n"
+            "\t\thttpServer := &http.Server{Handler: derpMux}\n",
+            derp_service_go,
+        )
+        derp_text = replace_once(
+            derp_text,
+            "\tcase adapter.StartStatePostStart:\n"
+            "\t\tfor _, options := range d.meshWith {\n",
+            "\tcase adapter.StartStatePostStart:\n"
+            "\t\tif len(d.verifyClientEndpoint) > 0 {\n"
+            "\t\t\tendpointManager := service.FromContext[adapter.EndpointManager](d.ctx)\n"
+            "\t\t\tfor _, endpointTag := range d.verifyClientEndpoint {\n"
+            "\t\t\t\tendpoint, loaded := endpointManager.Get(endpointTag)\n"
+            "\t\t\t\tif !loaded {\n"
+            '\t\t\t\t\treturn E.New("verify_client_endpoint: endpoint not found: ", endpointTag)\n'
+            "\t\t\t\t}\n"
+            "\t\t\t\tif err := adapter.StatusError(endpoint); err != nil {\n"
+            '\t\t\t\t\treturn E.Cause(err, "verify_client_endpoint: endpoint/tailscale[", endpointTag, "] failed to start")\n'
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\td.verifyReady.Store(true)\n"
+            "\t\t}\n"
+            "\t\tfor _, options := range d.meshWith {\n",
             derp_service_go,
         )
         derp_service_go.write_text(derp_text)
@@ -194,111 +184,132 @@ if vpn_types_go.is_file():
         )
         vpn_types_go.write_text(vpn_types_text)
 
-# SFW bc125cd666+ added Subtype to ReportEntry for goroutine leak crash reports
-if args.platform == "windows":
-    client_reports_go = Path("experimental/libbox/command_client_reports.go")
-    sfw_reports_cs = Path("../sing-box-for-windows/SFW/Tools/Reports.cs")
-    if (
-        client_reports_go.is_file()
-        and sfw_reports_cs.is_file()
-        and "Entry.Subtype" in sfw_reports_cs.read_text(encoding="utf-8")
-    ):
-        reports_text = client_reports_go.read_text(encoding="utf-8")
-        if "Subtype" not in reports_text:
-            reports_text = replace_once(
-                reports_text,
-                "type ReportEntry struct {\n\tName       string\n\tRecordedAt int64\n\tIsRead     bool\n}\n",
-                "type ReportEntry struct {\n\tName       string\n\tRecordedAt int64\n\tIsRead     bool\n\tSubtype    string\n}\n",
-                client_reports_go,
-            )
-            client_reports_go.write_text(reports_text, encoding="utf-8")
-
-# Synchronize netmon's interface getter across hot reloads that start the replacement endpoint before closing the old one
-netmon_state_go = Path("replace/tailscale/net/netmon/state.go")
-if netmon_state_go.is_file():
-    state_text = netmon_state_go.read_text()
-    if "altNetInterfaces atomic.Pointer" not in state_text:
-        if '"sync/atomic"' not in state_text:
-            state_text = replace_once(
-                state_text,
-                '\t"strings"\n',
-                '\t"strings"\n\t"sync/atomic"\n',
-                netmon_state_go,
-            )
-        state_text = replace_once(
-            state_text,
-            "var altNetInterfaces func() ([]Interface, error)\n\n// RegisterInterfaceGetter sets the function that's used to query\n// the system network interfaces.\nfunc RegisterInterfaceGetter(getInterfaces func() ([]Interface, error)) {\n\taltNetInterfaces = getInterfaces\n}",
-            "var altNetInterfaces atomic.Pointer[func() ([]Interface, error)]\n\n// RegisterInterfaceGetter sets the function that's used to query\n// the system network interfaces.\nfunc RegisterInterfaceGetter(getInterfaces func() ([]Interface, error)) {\n\tif getInterfaces == nil {\n\t\taltNetInterfaces.Store(nil)\n\t\treturn\n\t}\n\taltNetInterfaces.Store(&getInterfaces)\n}",
-            netmon_state_go,
+# Exclude sing-box's own TUN and bridge interfaces so Tailscale does not advertise 198.51.100.1 as a local endpoint
+tailscale_env_go = Path("protocol/tailscale/environment.go")
+if tailscale_env_go.is_file():
+    env_text = tailscale_env_go.read_text()
+    if "externalInterfaceFinder" not in env_text:
+        env_text = replace_once(
+            env_text,
+            '\t"net/netip"\n',
+            '\t"net/netip"\n\t"slices"\n\t"strconv"\n',
+            tailscale_env_go,
         )
-        state_text = replace_once(
-            state_text,
-            "func netInterfaces() ([]Interface, error) {\n\tif altNetInterfaces != nil {\n\t\treturn altNetInterfaces()\n\t}",
-            "func netInterfaces() ([]Interface, error) {\n\tif getInterfaces := altNetInterfaces.Load(); getInterfaces != nil {\n\t\treturn (*getInterfaces)()\n\t}",
-            netmon_state_go,
+        env_text = replace_once(
+            env_text,
+            '\tE "github.com/sagernet/sing/common/exceptions"\n',
+            '\t"github.com/sagernet/sing/common"\n\t"github.com/sagernet/sing/common/control"\n\tE "github.com/sagernet/sing/common/exceptions"\n',
+            tailscale_env_go,
         )
-        netmon_state_go.write_text(state_text)
-
-# Exclude sing-box's own TUN interfaces so Tailscale does not advertise 198.51.100.1 as a local endpoint
-system_binding_go = Path("protocol/tailscale/system_binding.go")
-if system_binding_go.is_file():
-    binding_text = system_binding_go.read_text()
-    if "filterExternalInterfaces" not in binding_text:
-        if "binding.interfaceFinder = interfaceFinder" in binding_text:
-            binding_text = replace_once(
-                binding_text,
-                "type systemBinding struct {\n\tinterfaceFinder control.InterfaceFinder\n",
-                "type systemBinding struct {\n\tinterfaceFinder  control.InterfaceFinder\n\tinterfaceMonitor tun.DefaultInterfaceMonitor\n",
-                system_binding_go,
-            )
-            binding_text = replace_once(
-                binding_text,
-                "common.Map(interfaceFinder.Interfaces(), func(it control.Interface) netmon.Interface {",
-                "common.Map(filterExternalInterfaces(interfaceFinder.Interfaces(), interfaceMonitor), func(it control.Interface) netmon.Interface {",
-                system_binding_go,
-            )
-            binding_text = replace_once(
-                binding_text,
-                "\t\tbinding.interfaceFinder = interfaceFinder\n",
-                "\t\tbinding.interfaceFinder = interfaceFinder\n\t\tbinding.interfaceMonitor = interfaceMonitor\n",
-                system_binding_go,
-            )
-            binding_text = replace_once(
-                binding_text,
-                "\tlastInterfaces := b.interfaceFinder.Interfaces()\n\telement := b.interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {\n\t\taccess.Lock()\n\t\tchanged := !slices.EqualFunc(lastInterfaces, interfaces, control.Interface.Equals)\n\t\tlastInterfaces = interfaces\n",
-                "\tlastInterfaces := filterExternalInterfaces(b.interfaceFinder.Interfaces(), b.interfaceMonitor)\n\telement := b.interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {\n\t\tfiltered := filterExternalInterfaces(interfaces, b.interfaceMonitor)\n\t\taccess.Lock()\n\t\tchanged := !slices.EqualFunc(lastInterfaces, filtered, control.Interface.Equals)\n\t\tlastInterfaces = filtered\n",
-                system_binding_go,
-            )
-        elif "network.InterfaceFinder().Interfaces()" in binding_text:
-            binding_text = replace_once(
-                binding_text,
-                "\tif platformInterface != nil && platformInterface.UsePlatformNetworkInterfaces() {\n\t\terr := network.UpdateInterfaces()\n\t\tif err != nil {\n\t\t\treturn systemBinding{}, err\n\t\t}\n\t\tnetmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {\n\t\t\treturn common.Map(network.InterfaceFinder().Interfaces(), func(it control.Interface) netmon.Interface {",
-                "\tif platformInterface != nil && platformInterface.UsePlatformNetworkInterfaces() {\n\t\terr := network.UpdateInterfaces()\n\t\tif err != nil {\n\t\t\treturn systemBinding{}, err\n\t\t}\n\t}\n\tif interfaceMonitor := network.InterfaceMonitor(); interfaceMonitor != nil {\n\t\tinterfaceFinder := network.InterfaceFinder()\n\t\tnetmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {\n\t\t\treturn common.Map(filterExternalInterfaces(interfaceFinder.Interfaces(), interfaceMonitor), func(it control.Interface) netmon.Interface {",
-                system_binding_go,
-            )
-            binding_text = replace_once(
-                binding_text,
-                "defaultInterface := network.InterfaceMonitor().DefaultInterface()",
-                "defaultInterface := interfaceMonitor.DefaultInterface()",
-                system_binding_go,
-            )
-        else:
-            raise RuntimeError(f"Unexpected layout in {system_binding_go}")
-        binding_text += (
-            "\nfunc filterExternalInterfaces(interfaces []control.Interface, interfaceMonitor tun.DefaultInterfaceMonitor) []control.Interface {\n"
-            "\tif interfaceMonitor == nil {\n"
-            "\t\treturn interfaces\n"
+        env_text = replace_once(
+            env_text,
+            '\t"github.com/sagernet/sing/common/ntp"\n',
+            '\t"github.com/sagernet/sing/common/ntp"\n\t"github.com/sagernet/sing/common/x/list"\n',
+            tailscale_env_go,
+        )
+        env_text = replace_once(
+            env_text,
+            "\t\tInterfaceFinder: networkManager.InterfaceFinder(),\n",
+            "\t\tInterfaceFinder: &externalInterfaceFinder{InterfaceFinder: networkManager.InterfaceFinder(), networkManager: networkManager},\n",
+            tailscale_env_go,
+        )
+        env_text += (
+            "\ntype externalInterfaceFinder struct {\n"
+            "\tcontrol.InterfaceFinder\n"
+            "\tnetworkManager adapter.NetworkManager\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) excludedNames() []string {\n"
+            "\tvar excluded []string\n"
+            "\tif monitor := f.networkManager.InterfaceMonitor(); monitor != nil {\n"
+            "\t\texcluded = monitor.MyInterfaces()\n"
             "\t}\n"
-            "\tmyInterfaces := interfaceMonitor.MyInterfaces()\n"
-            "\tif len(myInterfaces) == 0 {\n"
+            "\tbridge := f.networkManager.BridgeInterfaces()\n"
+            "\tif len(bridge) == 0 {\n"
+            "\t\treturn excluded\n"
+            "\t}\n"
+            "\treturn append(slices.Clone(excluded), bridge...)\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) isExcluded(name string) bool {\n"
+            "\treturn slices.Contains(f.excludedNames(), name)\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) filterInterfaces(interfaces []control.Interface) []control.Interface {\n"
+            "\texcluded := f.excludedNames()\n"
+            "\tif len(excluded) == 0 {\n"
             "\t\treturn interfaces\n"
             "\t}\n"
             "\treturn common.Filter(interfaces, func(it control.Interface) bool {\n"
-            "\t\treturn !common.Contains(myInterfaces, it.Name)\n"
+            "\t\treturn !slices.Contains(excluded, it.Name)\n"
+            "\t})\n"
+            "}\n"
+            "\nfunc missingInterfaceError(addr net.Addr) error {\n"
+            '\treturn &net.OpError{Op: "route", Net: "ip+net", Addr: addr, Err: E.New("no such network interface")}\n'
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) Interfaces() []control.Interface {\n"
+            "\treturn f.filterInterfaces(f.InterfaceFinder.Interfaces())\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) ByName(name string) (*control.Interface, error) {\n"
+            "\tiif, err := f.InterfaceFinder.ByName(name)\n"
+            "\tif err != nil {\n"
+            "\t\treturn nil, err\n"
+            "\t}\n"
+            "\tif f.isExcluded(iif.Name) {\n"
+            "\t\treturn nil, missingInterfaceError(&net.IPAddr{})\n"
+            "\t}\n"
+            "\treturn iif, nil\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) ByIndex(index int) (*control.Interface, error) {\n"
+            "\tiif, err := f.InterfaceFinder.ByIndex(index)\n"
+            "\tif err != nil {\n"
+            "\t\treturn nil, err\n"
+            "\t}\n"
+            "\tif f.isExcluded(iif.Name) {\n"
+            "\t\treturn nil, missingInterfaceError(&net.IPAddr{})\n"
+            "\t}\n"
+            "\treturn iif, nil\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) ByAddr(addr netip.Addr) (*control.Interface, error) {\n"
+            '\tif addr.Zone() != "" {\n'
+            "\t\tindex, err := strconv.Atoi(addr.Zone())\n"
+            "\t\tif err == nil {\n"
+            "\t\t\treturn f.ByIndex(index)\n"
+            "\t\t}\n"
+            "\t\treturn f.ByName(addr.Zone())\n"
+            "\t}\n"
+            "\tinterfaces := f.Interfaces()\n"
+            "\tfor i := range interfaces {\n"
+            "\t\tiif := &interfaces[i]\n"
+            "\t\tif iif.Flags&net.FlagRunning == 0 {\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tfor _, prefix := range iif.Addresses {\n"
+            "\t\t\tif prefix.Addr() == addr {\n"
+            "\t\t\t\treturn iif, nil\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tfor i := range interfaces {\n"
+            "\t\tiif := &interfaces[i]\n"
+            "\t\tif iif.Flags&net.FlagRunning == 0 {\n"
+            "\t\t\tcontinue\n"
+            "\t\t}\n"
+            "\t\tfor _, prefix := range iif.Addresses {\n"
+            "\t\t\tif prefix.Addr().Is6() && prefix.Addr().IsLinkLocalUnicast() {\n"
+            "\t\t\t\tcontinue\n"
+            "\t\t\t}\n"
+            "\t\t\tif prefix.Contains(addr) {\n"
+            "\t\t\t\treturn iif, nil\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\treturn nil, missingInterfaceError(&net.IPAddr{IP: addr.AsSlice()})\n"
+            "}\n"
+            "\nfunc (f *externalInterfaceFinder) RegisterInterfaceUpdateCallback(callback control.InterfaceUpdateCallback) *list.Element[control.InterfaceUpdateCallback] {\n"
+            "\treturn f.InterfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {\n"
+            "\t\tcallback(f.filterInterfaces(interfaces))\n"
             "\t})\n"
             "}\n"
         )
-        system_binding_go.write_text(binding_text)
+        tailscale_env_go.write_text(env_text)
 
 # Clear cached history without mutating shared URLTestHistory pointers or keeping FailedDelay metadata
 urltest_go = Path("common/urltest/urltest.go")
@@ -314,7 +325,7 @@ if urltest_go.is_file():
         urltest_text = replace_once(
             urltest_text,
             "func (s *HistoryStorage) DeleteURLTestHistory(tag string) {\n",
-            "func (s *HistoryStorage) ClearURLTestHistoryQuiet(tag string) {\n\tif s == nil {\n\t\treturn\n\t}\n\ts.access.Lock()\n\tif s.clearSeq == nil {\n\t\ts.clearSeq = make(map[string]uint64)\n\t}\n\ts.clearSeq[tag]++\n\tdelete(s.delayHistory, tag)\n\ts.access.Unlock()\n}\n\nfunc (s *HistoryStorage) ClearURLTestHistory(tag string) {\n\tif s == nil {\n\t\treturn\n\t}\n\ts.ClearURLTestHistoryQuiet(tag)\n\ts.notifyUpdated()\n}\n\nfunc (s *HistoryStorage) SyncURLTestOwners(owners map[string]adapter.Outbound) {\n\tif s == nil {\n\t\treturn\n\t}\n\ts.access.Lock()\n\tif s.clearSeq == nil {\n\t\ts.clearSeq = make(map[string]uint64)\n\t}\n\tfor tag, prev := range s.owners {\n\t\tif cur, ok := owners[tag]; !ok || cur != prev {\n\t\t\ts.clearSeq[tag]++\n\t\t}\n\t}\n\ts.owners = owners\n\ts.access.Unlock()\n}\n\nfunc (s *HistoryStorage) URLTestGeneration(tag string, detour adapter.Outbound) (clearSeq uint64, detourEpoch uint64) {\n\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok {\n\t\tdetourEpoch = ep.URLTestEpoch()\n\t}\n\tif s == nil {\n\t\treturn 0, detourEpoch\n\t}\n\ts.access.RLock()\n\tclearSeq = s.clearSeq[tag]\n\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok {\n\t\tdetourEpoch = ep.URLTestEpoch()\n\t}\n\ts.access.RUnlock()\n\treturn clearSeq, detourEpoch\n}\n\nfunc (s *HistoryStorage) clearIfDisabled(tag string, clearSeq uint64, detourEpoch uint64, detour adapter.Outbound) {\n\tif s == nil {\n\t\treturn\n\t}\n\tvar changed bool\n\ts.access.Lock()\n\tif s.owners != nil && detour != nil {\n\t\tif owner, ok := s.owners[tag]; !ok || owner != detour {\n\t\t\ts.access.Unlock()\n\t\t\treturn\n\t\t}\n\t}\n\tif _, existed := s.delayHistory[tag]; existed && s.clearSeq[tag] == clearSeq {\n\t\tdisabled := false\n\t\tif checker, ok := detour.(interface{ CanURLTest() bool }); ok && !checker.CanURLTest() {\n\t\t\tdisabled = true\n\t\t}\n\t\tsameEpoch := true\n\t\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok {\n\t\t\tsameEpoch = ep.URLTestEpoch() == detourEpoch\n\t\t}\n\t\tif disabled && sameEpoch {\n\t\t\tif s.clearSeq == nil {\n\t\t\t\ts.clearSeq = make(map[string]uint64)\n\t\t\t}\n\t\t\ts.clearSeq[tag]++\n\t\t\tdelete(s.delayHistory, tag)\n\t\t\tchanged = true\n\t\t}\n\t}\n\ts.access.Unlock()\n\tif changed {\n\t\ts.notifyUpdated()\n\t}\n}\n\nfunc (s *HistoryStorage) PrepareURLTestProbe(tag string, detour adapter.Outbound) (clearSeq uint64, detourEpoch uint64, ok bool) {\n\tif s == nil {\n\t\tif checker, has := detour.(interface{ CanURLTest() bool }); has && !checker.CanURLTest() {\n\t\t\treturn 0, 0, false\n\t\t}\n\t\tif ep, has := detour.(interface{ URLTestEpoch() uint64 }); has {\n\t\t\tdetourEpoch = ep.URLTestEpoch()\n\t\t}\n\t\treturn 0, detourEpoch, true\n\t}\n\ts.access.RLock()\n\tif s.owners != nil && detour != nil {\n\t\tif owner, exists := s.owners[tag]; !exists || owner != detour {\n\t\t\ts.access.RUnlock()\n\t\t\treturn 0, 0, false\n\t\t}\n\t}\n\tclearSeq = s.clearSeq[tag]\n\t_, hasHistory := s.delayHistory[tag]\n\tdisabled := false\n\tif checker, has := detour.(interface{ CanURLTest() bool }); has && !checker.CanURLTest() {\n\t\tdisabled = true\n\t}\n\tif ep, has := detour.(interface{ URLTestEpoch() uint64 }); has {\n\t\tdetourEpoch = ep.URLTestEpoch()\n\t}\n\ts.access.RUnlock()\n\tif disabled {\n\t\tif hasHistory {\n\t\t\ts.clearIfDisabled(tag, clearSeq, detourEpoch, detour)\n\t\t}\n\t\treturn 0, 0, false\n\t}\n\treturn clearSeq, detourEpoch, true\n}\n\nfunc (s *HistoryStorage) CommitURLTestProbe(tag string, clearSeq uint64, detourEpoch uint64, detour adapter.Outbound, history *adapter.URLTestHistory, failed bool, notify bool) bool {\n\tif s == nil {\n\t\treturn false\n\t}\n\ts.access.Lock()\n\tif s.owners != nil && detour != nil {\n\t\tif owner, ok := s.owners[tag]; !ok || owner != detour {\n\t\t\ts.access.Unlock()\n\t\t\treturn false\n\t\t}\n\t}\n\tif checker, ok := detour.(interface{ CanURLTest() bool }); ok && !checker.CanURLTest() {\n\t\ts.access.Unlock()\n\t\treturn false\n\t}\n\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok && ep.URLTestEpoch() != detourEpoch {\n\t\ts.access.Unlock()\n\t\treturn false\n\t}\n\tif s.clearSeq[tag] != clearSeq {\n\t\ts.access.Unlock()\n\t\treturn false\n\t}\n\tif failed {\n\t\tnow := time.Now()\n\t\tif old, ok := s.delayHistory[tag]; ok && old != nil {\n\t\t\told.Delay = FailedDelay\n\t\t\told.Time = now\n\t\t} else {\n\t\t\ts.delayHistory[tag] = &adapter.URLTestHistory{Delay: FailedDelay, Time: now}\n\t\t}\n\t} else if history != nil {\n\t\tif old, ok := s.delayHistory[tag]; ok && old != nil {\n\t\t\told.Delay = history.Delay\n\t\t\told.Time = history.Time\n\t\t} else {\n\t\t\tcopied := *history\n\t\t\ts.delayHistory[tag] = &copied\n\t\t}\n\t}\n\ts.access.Unlock()\n\tif notify {\n\t\ts.notifyUpdated()\n\t}\n\treturn true\n}\n\nfunc (s *HistoryStorage) DeleteURLTestHistory(tag string) {\n",
+            "func (s *HistoryStorage) ClearURLTestHistoryQuiet(tag string) {\n\tif s == nil {\n\t\treturn\n\t}\n\ts.access.Lock()\n\tif s.clearSeq == nil {\n\t\ts.clearSeq = make(map[string]uint64)\n\t}\n\ts.clearSeq[tag]++\n\tdelete(s.delayHistory, tag)\n\ts.access.Unlock()\n}\n\nfunc (s *HistoryStorage) ClearURLTestHistory(tag string) {\n\tif s == nil {\n\t\treturn\n\t}\n\ts.ClearURLTestHistoryQuiet(tag)\n\ts.notifyUpdated()\n}\n\nfunc (s *HistoryStorage) SyncURLTestOwners(owners map[string]adapter.Outbound) {\n\tif s == nil {\n\t\treturn\n\t}\n\ts.access.Lock()\n\tif s.clearSeq == nil {\n\t\ts.clearSeq = make(map[string]uint64)\n\t}\n\tfor tag, prev := range s.owners {\n\t\tif cur, ok := owners[tag]; !ok || cur != prev {\n\t\t\ts.clearSeq[tag]++\n\t\t}\n\t}\n\ts.owners = owners\n\ts.access.Unlock()\n}\n\nfunc (s *HistoryStorage) URLTestGeneration(tag string, detour adapter.Outbound) (clearSeq uint64, detourEpoch uint64) {\n\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok {\n\t\tdetourEpoch = ep.URLTestEpoch()\n\t}\n\tif s == nil {\n\t\treturn 0, detourEpoch\n\t}\n\ts.access.RLock()\n\tclearSeq = s.clearSeq[tag]\n\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok {\n\t\tdetourEpoch = ep.URLTestEpoch()\n\t}\n\ts.access.RUnlock()\n\treturn clearSeq, detourEpoch\n}\n\nfunc (s *HistoryStorage) clearIfDisabled(tag string, clearSeq uint64, detourEpoch uint64, detour adapter.Outbound) {\n\tif s == nil {\n\t\treturn\n\t}\n\tvar changed bool\n\ts.access.Lock()\n\tif s.owners != nil && detour != nil {\n\t\tif owner, ok := s.owners[tag]; !ok || owner != detour {\n\t\t\ts.access.Unlock()\n\t\t\treturn\n\t\t}\n\t}\n\tif _, existed := s.delayHistory[tag]; existed && s.clearSeq[tag] == clearSeq {\n\t\tdisabled := false\n\t\tif checker, ok := detour.(interface{ CanURLTest() bool }); ok && !checker.CanURLTest() {\n\t\t\tdisabled = true\n\t\t}\n\t\tsameEpoch := true\n\t\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok {\n\t\t\tsameEpoch = ep.URLTestEpoch() == detourEpoch\n\t\t}\n\t\tif disabled && sameEpoch {\n\t\t\tif s.clearSeq == nil {\n\t\t\t\ts.clearSeq = make(map[string]uint64)\n\t\t\t}\n\t\t\ts.clearSeq[tag]++\n\t\t\tdelete(s.delayHistory, tag)\n\t\t\tchanged = true\n\t\t}\n\t}\n\ts.access.Unlock()\n\tif changed {\n\t\ts.notifyUpdated()\n\t}\n}\n\nfunc (s *HistoryStorage) PrepareURLTestProbe(tag string, detour adapter.Outbound) (clearSeq uint64, detourEpoch uint64, ok bool) {\n\tif s == nil {\n\t\tif checker, has := detour.(interface{ CanURLTest() bool }); has && !checker.CanURLTest() {\n\t\t\treturn 0, 0, false\n\t\t}\n\t\tif ep, has := detour.(interface{ URLTestEpoch() uint64 }); has {\n\t\t\tdetourEpoch = ep.URLTestEpoch()\n\t\t}\n\t\treturn 0, detourEpoch, true\n\t}\n\ts.access.RLock()\n\tif s.owners != nil && detour != nil {\n\t\tif owner, exists := s.owners[tag]; !exists || owner != detour {\n\t\t\ts.access.RUnlock()\n\t\t\treturn 0, 0, false\n\t\t}\n\t}\n\tclearSeq = s.clearSeq[tag]\n\t_, hasHistory := s.delayHistory[tag]\n\tdisabled := false\n\tif checker, has := detour.(interface{ CanURLTest() bool }); has && !checker.CanURLTest() {\n\t\tdisabled = true\n\t}\n\tif ep, has := detour.(interface{ URLTestEpoch() uint64 }); has {\n\t\tdetourEpoch = ep.URLTestEpoch()\n\t}\n\ts.access.RUnlock()\n\tif disabled {\n\t\tif hasHistory {\n\t\t\ts.clearIfDisabled(tag, clearSeq, detourEpoch, detour)\n\t\t}\n\t\treturn 0, 0, false\n\t}\n\treturn clearSeq, detourEpoch, true\n}\n\nfunc (s *HistoryStorage) CommitURLTestProbe(tag string, clearSeq uint64, detourEpoch uint64, detour adapter.Outbound, history *adapter.URLTestHistory, failed bool, notify bool) bool {\n\tif s == nil {\n\t\treturn false\n\t}\n\ts.access.Lock()\n\tif s.owners != nil && detour != nil {\n\t\tif owner, ok := s.owners[tag]; !ok || owner != detour {\n\t\t\ts.access.Unlock()\n\t\t\treturn false\n\t\t}\n\t}\n\tif checker, ok := detour.(interface{ CanURLTest() bool }); ok && !checker.CanURLTest() {\n\t\ts.access.Unlock()\n\t\treturn false\n\t}\n\tif ep, ok := detour.(interface{ URLTestEpoch() uint64 }); ok && ep.URLTestEpoch() != detourEpoch {\n\t\ts.access.Unlock()\n\t\treturn false\n\t}\n\tif s.clearSeq[tag] != clearSeq {\n\t\ts.access.Unlock()\n\t\treturn false\n\t}\n\tif failed {\n\t\tnow := time.Now()\n\t\tif history != nil && !history.Time.IsZero() {\n\t\t\tif old, ok := s.delayHistory[tag]; ok && old != nil && old.Time.After(history.Time) {\n\t\t\t\ts.access.Unlock()\n\t\t\t\treturn false\n\t\t\t}\n\t\t\tnow = history.Time\n\t\t}\n\t\tif old, ok := s.delayHistory[tag]; ok && old != nil {\n\t\t\told.Delay = FailedDelay\n\t\t\told.Time = now\n\t\t} else {\n\t\t\ts.delayHistory[tag] = &adapter.URLTestHistory{Delay: FailedDelay, Time: now}\n\t\t}\n\t} else if history != nil {\n\t\tif old, ok := s.delayHistory[tag]; ok && old != nil {\n\t\t\tif !history.Time.IsZero() && old.Time.After(history.Time) {\n\t\t\t\ts.access.Unlock()\n\t\t\t\treturn false\n\t\t\t}\n\t\t\told.Delay = history.Delay\n\t\t\told.Time = history.Time\n\t\t} else {\n\t\t\tcopied := *history\n\t\t\ts.delayHistory[tag] = &copied\n\t\t}\n\t}\n\ts.access.Unlock()\n\tif notify {\n\t\ts.notifyUpdated()\n\t}\n\treturn true\n}\n\nfunc (s *HistoryStorage) DeleteURLTestHistory(tag string) {\n",
             urltest_go,
         )
         old_notify = "func (s *HistoryStorage) NotifyUpdated() {\n\ts.access.RLock()\n\tdefer s.access.RUnlock()\n\ts.notifyUpdated()\n}\n"
@@ -364,26 +375,18 @@ if group_modes_go.is_file():
             "\t\tif current != nil {\n\t\t\tif currentHistory := g.historyOf(current, network); currentHistory != nil {\n\t\t\t\tif _, degraded := g.degraded.LoadAndDelete(network); degraded {\n\t\t\t\t\tif fastest := g.fastestByDelay(network); fastest != nil && fastest != current {\n\t\t\t\t\t\tif fastestHistory := g.historyOf(fastest, network); fastestHistory != nil &&\n\t\t\t\t\t\t\tfloat64(fastestHistory.Delay)*degradeMoveRatio < float64(currentHistory.Delay) {\n\t\t\t\t\t\t\treturn fastest, true\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\treturn current, true\n\t\t\t}\n\t\t}\n",
             group_modes_go,
         )
-        if "func (g *URLTestGroup) penaltyFailoverListen(" in modes_text:
-            modes_text = replace_once(
-                modes_text,
-                "func (g *URLTestGroup) penaltyFailoverDial(ctx context.Context, network string, destination M.Socksaddr, failed adapter.Outbound, dialErr error) (conn net.Conn, ok bool) {\n\tif !isPathDeadDialError(dialErr) {\n\t\treturn nil, false\n\t}\n\tg.history.DeleteURLTestHistory(RealTag(failed, network))\n\tg.penaltyAdd(failed.Tag())\n\tg.maybeForceRetest()\n\tfallback := g.fallbackFor(network, failed)\n\tif fallback == nil {\n\t\treturn nil, false\n\t}\n\tconn, err := fallback.DialContext(ctx, network, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback dial via \", fallback.Tag()))\n\t\tif isPathDeadDialError(err) || !E.IsClosedOrCanceled(err) { // not when the app canceled it\n\t\t\tg.history.DeleteURLTestHistory(RealTag(fallback, network))\n\t\t}\n\t\tif isPathDeadDialError(err) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n",
-                "func (g *URLTestGroup) penaltyFailoverDial(ctx context.Context, network string, destination M.Socksaddr, failed adapter.Outbound, failedTag string, failedTarget adapter.Outbound, clearSeq uint64, detourEpoch uint64, dialErr error) (conn net.Conn, ok bool) {\n\tif !isPathDeadDialError(dialErr) {\n\t\treturn nil, false\n\t}\n\tif g.history.CommitURLTestProbe(failedTag, clearSeq, detourEpoch, failedTarget, nil, true, true) {\n\t\tg.penaltyAdd(failed.Tag())\n\t\tg.maybeForceRetest()\n\t}\n\tfallback := g.fallbackFor(network, failed)\n\tif fallback == nil {\n\t\treturn nil, false\n\t}\n\tfallbackTag, fallbackTarget := realURLTestTarget(fallback, network)\n\tfallbackClearSeq, fallbackEpoch := g.history.URLTestGeneration(fallbackTag, fallbackTarget)\n\tconn, err := fallback.DialContext(ctx, network, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback dial via \", fallback.Tag()))\n\t\tcommitted := true\n\t\tif isPathDeadDialError(err) || !E.IsClosedOrCanceled(err) { // not when the app canceled it\n\t\t\tcommitted = g.history.CommitURLTestProbe(fallbackTag, fallbackClearSeq, fallbackEpoch, fallbackTarget, nil, true, true)\n\t\t}\n\t\tif committed && isPathDeadDialError(err) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n",
-                group_modes_go,
-            )
-            modes_text = replace_once(
-                modes_text,
-                "func (g *URLTestGroup) penaltyFailoverListen(ctx context.Context, destination M.Socksaddr, failed adapter.Outbound, listenErr error) (conn net.PacketConn, ok bool) {\n\tif !isPathDeadDialError(listenErr) {\n\t\treturn nil, false\n\t}\n\tg.history.DeleteURLTestHistory(RealTag(failed, N.NetworkUDP))\n\tg.penaltyAdd(failed.Tag())\n\tg.maybeForceRetest()\n\tfallback := g.fallbackFor(N.NetworkUDP, failed)\n\tif fallback == nil {\n\t\treturn nil, false\n\t}\n\tconn, err := fallback.ListenPacket(ctx, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback listen via \", fallback.Tag()))\n\t\tif isPathDeadDialError(err) {\n\t\t\tg.history.DeleteURLTestHistory(RealTag(fallback, N.NetworkUDP))\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n",
-                "func (g *URLTestGroup) penaltyFailoverListen(ctx context.Context, destination M.Socksaddr, failed adapter.Outbound, failedTag string, failedTarget adapter.Outbound, clearSeq uint64, detourEpoch uint64, listenErr error) (conn net.PacketConn, ok bool) {\n\tif !isPathDeadDialError(listenErr) {\n\t\treturn nil, false\n\t}\n\tif g.history.CommitURLTestProbe(failedTag, clearSeq, detourEpoch, failedTarget, nil, true, true) {\n\t\tg.penaltyAdd(failed.Tag())\n\t\tg.maybeForceRetest()\n\t}\n\tfallback := g.fallbackFor(N.NetworkUDP, failed)\n\tif fallback == nil {\n\t\treturn nil, false\n\t}\n\tfallbackTag, fallbackTarget := realURLTestTarget(fallback, N.NetworkUDP)\n\tfallbackClearSeq, fallbackEpoch := g.history.URLTestGeneration(fallbackTag, fallbackTarget)\n\tconn, err := fallback.ListenPacket(ctx, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback listen via \", fallback.Tag()))\n\t\tif isPathDeadDialError(err) && g.history.CommitURLTestProbe(fallbackTag, fallbackClearSeq, fallbackEpoch, fallbackTarget, nil, true, true) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n",
-                group_modes_go,
-            )
-        else:
-            modes_text = replace_once(
-                modes_text,
-                '\tconn, err := fallback.DialContext(ctx, network, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, "fallback dial via ", fallback.Tag()))\n\t\tg.history.DeleteURLTestHistory(fallback.Tag())\n\t\tif isPathDeadDialError(err) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n',
-                '\tfallbackTag, fallbackTarget := realURLTestTarget(fallback, network)\n\tfallbackClearSeq, fallbackEpoch := g.history.URLTestGeneration(fallbackTag, fallbackTarget)\n\tconn, err := fallback.DialContext(ctx, network, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, "fallback dial via ", fallback.Tag()))\n\t\tif g.history.CommitURLTestProbe(fallbackTag, fallbackClearSeq, fallbackEpoch, fallbackTarget, nil, true, true) && isPathDeadDialError(err) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n',
-                group_modes_go,
-            )
+        modes_text = replace_once(
+            modes_text,
+            "func (g *URLTestGroup) penaltyFailoverDial(ctx context.Context, network string, destination M.Socksaddr, failed adapter.Outbound, dialErr error) (conn net.Conn, ok bool) {\n\tif !isPathDeadDialError(dialErr) {\n\t\treturn nil, false\n\t}\n\tg.history.DeleteURLTestHistory(RealTag(failed, network))\n\tg.penaltyAdd(failed.Tag())\n\tg.maybeForceRetest()\n\tif ctx.Err() != nil { // the time is up: another try would fail at once, and be held against that member\n\t\treturn nil, false\n\t}\n\tfallback := g.fallbackFor(network, failed)\n\tif fallback == nil {\n\t\treturn nil, false\n\t}\n\tconn, err := fallback.DialContext(ctx, network, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback dial via \", fallback.Tag()))\n\t\tif isPathDeadDialError(err) || !E.IsClosedOrCanceled(err) { // not when the app canceled it\n\t\t\tg.history.DeleteURLTestHistory(RealTag(fallback, network))\n\t\t}\n\t\tif isPathDeadDialError(err) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n\tg.penaltyReset(fallback.Tag())\n\tg.moveSelection(network, fallback)\n\treturn conn, true\n}\n",
+            "func (g *URLTestGroup) penaltyFailoverDial(ctx context.Context, network string, destination M.Socksaddr, failed adapter.Outbound, dialErr error) (conn net.Conn, ok bool) {\n\tfailedTag, failedTarget := realURLTestTarget(failed, network)\n\tclearSeq, detourEpoch := g.history.URLTestGeneration(failedTag, failedTarget)\n\tconn, ok, _ = g.penaltyFailoverDialAt(ctx, network, destination, failed, failedTag, failedTarget, clearSeq, detourEpoch, dialErr)\n\treturn conn, ok\n}\n\nfunc (g *URLTestGroup) penaltyFailoverDialAt(ctx context.Context, network string, destination M.Socksaddr, failed adapter.Outbound, failedTag string, failedTarget adapter.Outbound, clearSeq uint64, detourEpoch uint64, dialErr error) (conn net.Conn, ok bool, primaryCommitted bool) {\n\tif !isPathDeadDialError(dialErr) {\n\t\treturn nil, false, false\n\t}\n\tprimaryCommitted = g.history.CommitURLTestProbe(failedTag, clearSeq, detourEpoch, failedTarget, nil, true, true)\n\tif primaryCommitted {\n\t\tg.penaltyAdd(failed.Tag())\n\t\tg.maybeForceRetest()\n\t}\n\tif ctx.Err() != nil { // the time is up: another try would fail at once, and be held against that member\n\t\treturn nil, false, primaryCommitted\n\t}\n\tfallback := g.fallbackFor(network, failed)\n\tif fallback == nil {\n\t\treturn nil, false, primaryCommitted\n\t}\n\tfallbackTag, fallbackTarget := realURLTestTarget(fallback, network)\n\tfallbackClearSeq, fallbackEpoch := g.history.URLTestGeneration(fallbackTag, fallbackTarget)\n\tconn, err := fallback.DialContext(ctx, network, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback dial via \", fallback.Tag()))\n\t\tcommitted := true\n\t\tif isPathDeadDialError(err) || !E.IsClosedOrCanceled(err) { // not when the app canceled it\n\t\t\tcommitted = g.history.CommitURLTestProbe(fallbackTag, fallbackClearSeq, fallbackEpoch, fallbackTarget, nil, true, true)\n\t\t}\n\t\tif committed && isPathDeadDialError(err) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false, primaryCommitted\n\t}\n\tg.penaltyReset(fallback.Tag())\n\tg.moveSelection(network, fallback)\n\treturn conn, true, primaryCommitted\n}\n",
+            group_modes_go,
+        )
+        modes_text = replace_once(
+            modes_text,
+            "func (g *URLTestGroup) penaltyFailoverListen(ctx context.Context, destination M.Socksaddr, failed adapter.Outbound, listenErr error) (conn net.PacketConn, ok bool) {\n\tif !isPathDeadDialError(listenErr) {\n\t\treturn nil, false\n\t}\n\tg.history.DeleteURLTestHistory(RealTag(failed, N.NetworkUDP))\n\tg.penaltyAdd(failed.Tag())\n\tg.maybeForceRetest()\n\tif ctx.Err() != nil {\n\t\treturn nil, false\n\t}\n\tfallback := g.fallbackFor(N.NetworkUDP, failed)\n\tif fallback == nil {\n\t\treturn nil, false\n\t}\n\tconn, err := fallback.ListenPacket(ctx, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback listen via \", fallback.Tag()))\n\t\tif isPathDeadDialError(err) {\n\t\t\tg.history.DeleteURLTestHistory(RealTag(fallback, N.NetworkUDP))\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false\n\t}\n\tg.penaltyReset(fallback.Tag())\n\tg.moveSelection(N.NetworkUDP, fallback)\n\treturn conn, true\n}\n",
+            "func (g *URLTestGroup) penaltyFailoverListen(ctx context.Context, destination M.Socksaddr, failed adapter.Outbound, listenErr error) (conn net.PacketConn, ok bool) {\n\tfailedTag, failedTarget := realURLTestTarget(failed, N.NetworkUDP)\n\tclearSeq, detourEpoch := g.history.URLTestGeneration(failedTag, failedTarget)\n\tconn, ok, _ = g.penaltyFailoverListenAt(ctx, destination, failed, failedTag, failedTarget, clearSeq, detourEpoch, listenErr)\n\treturn conn, ok\n}\n\nfunc (g *URLTestGroup) penaltyFailoverListenAt(ctx context.Context, destination M.Socksaddr, failed adapter.Outbound, failedTag string, failedTarget adapter.Outbound, clearSeq uint64, detourEpoch uint64, listenErr error) (conn net.PacketConn, ok bool, primaryCommitted bool) {\n\tif !isPathDeadDialError(listenErr) {\n\t\treturn nil, false, false\n\t}\n\tprimaryCommitted = g.history.CommitURLTestProbe(failedTag, clearSeq, detourEpoch, failedTarget, nil, true, true)\n\tif primaryCommitted {\n\t\tg.penaltyAdd(failed.Tag())\n\t\tg.maybeForceRetest()\n\t}\n\tif ctx.Err() != nil {\n\t\treturn nil, false, primaryCommitted\n\t}\n\tfallback := g.fallbackFor(N.NetworkUDP, failed)\n\tif fallback == nil {\n\t\treturn nil, false, primaryCommitted\n\t}\n\tfallbackTag, fallbackTarget := realURLTestTarget(fallback, N.NetworkUDP)\n\tfallbackClearSeq, fallbackEpoch := g.history.URLTestGeneration(fallbackTag, fallbackTarget)\n\tconn, err := fallback.ListenPacket(ctx, destination)\n\tif err != nil {\n\t\tg.logger.Error(E.Cause(err, \"fallback listen via \", fallback.Tag()))\n\t\tif isPathDeadDialError(err) && g.history.CommitURLTestProbe(fallbackTag, fallbackClearSeq, fallbackEpoch, fallbackTarget, nil, true, true) {\n\t\t\tg.penaltyAdd(fallback.Tag())\n\t\t\tg.maybeForceRetest()\n\t\t}\n\t\treturn nil, false, primaryCommitted\n\t}\n\tg.penaltyReset(fallback.Tag())\n\tg.moveSelection(N.NetworkUDP, fallback)\n\treturn conn, true, primaryCommitted\n}\n",
+            group_modes_go,
+        )
         group_modes_go.write_text(modes_text)
 
 # Skip explicit URL-test group probes and reject in-flight results on endpoints without an active exit node
@@ -399,51 +402,66 @@ if group_urltest_go.is_file():
         )
         group_urltest_text = replace_once(
             group_urltest_text,
-            "\t\tdefault:\n\t\t\thistory := b.history.LoadURLTestHistory(tag)\n\t\t\tif !force && history != nil && time.Since(history.Time) < interval {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tb.checked[tag] = true\n\t\t\tb.batch.Go(tag, func() (any, error) {\n",
-            "\t\tdefault:\n\t\t\tclearSeq, detourEpoch, ok := b.history.PrepareURLTestProbe(tag, detour)\n\t\t\tif !ok {\n\t\t\t\tb.checked[tag] = true\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\thistory := b.history.LoadURLTestHistory(tag)\n\t\t\tif !force && history != nil && time.Since(history.Time) < interval {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tb.checked[tag] = true\n\t\t\tb.batch.Go(tag, func() (any, error) {\n",
+            "\tfailedAt map[string]time.Time //H: when each of deleted failed\n",
+            "\tfailedAt map[string]time.Time //H: when each of deleted failed\n\tprobes   map[string]urlTestProbe\n",
             group_urltest_go,
         )
-        if "penaltyFailoverListen(" in group_urltest_text:
-            group_urltest_text = replace_once(
-                group_urltest_text,
-                "\tconn, err := outbound.DialContext(ctx, network, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tif conn, ok := s.group.penaltyFailoverDial(ctx, network, destination, outbound, err); ok { //H: one more try through the best other member, before upstream's check: it moves the selection without closing live connections\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) {\n\t\ts.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))\n\t\ts.PerformUpdateCheck()\n\t}\n",
-                "\toutboundTag, target := realURLTestTarget(outbound, network)\n\tclearSeq, detourEpoch := s.group.history.URLTestGeneration(outboundTag, target)\n\tconn, err := outbound.DialContext(ctx, network, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tif conn, ok := s.group.penaltyFailoverDial(ctx, network, destination, outbound, outboundTag, target, clearSeq, detourEpoch, err); ok { //H: one more try through the best other member, before upstream's check: it moves the selection without closing live connections\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) {\n\t\tif s.group.history.CommitURLTestProbe(outboundTag, clearSeq, detourEpoch, target, nil, true, true) {\n\t\t\ts.PerformUpdateCheck()\n\t\t}\n\t}\n",
-                group_urltest_go,
-            )
-            group_urltest_text = replace_once(
-                group_urltest_text,
-                "\tconn, err := outbound.ListenPacket(ctx, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tif conn, ok := s.group.penaltyFailoverListen(ctx, destination, outbound, err); ok { //H: as DialContext\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) {\n\t\ts.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))\n\t\ts.PerformUpdateCheck()\n\t}\n",
-                "\toutboundTag, target := realURLTestTarget(outbound, N.NetworkUDP)\n\tclearSeq, detourEpoch := s.group.history.URLTestGeneration(outboundTag, target)\n\tconn, err := outbound.ListenPacket(ctx, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tif conn, ok := s.group.penaltyFailoverListen(ctx, destination, outbound, outboundTag, target, clearSeq, detourEpoch, err); ok { //H: as DialContext\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) {\n\t\tif s.group.history.CommitURLTestProbe(outboundTag, clearSeq, detourEpoch, target, nil, true, true) {\n\t\t\ts.PerformUpdateCheck()\n\t\t}\n\t}\n",
-                group_urltest_go,
-            )
-        else:
-            group_urltest_text = replace_once(
-                group_urltest_text,
-                "\tconn, err := outbound.DialContext(ctx, network, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\ts.group.history.DeleteURLTestHistory(outbound.Tag())\n",
-                "\toutboundTag, target := realURLTestTarget(outbound, network)\n\tclearSeq, detourEpoch := s.group.history.URLTestGeneration(outboundTag, target)\n\tconn, err := outbound.DialContext(ctx, network, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\ts.group.history.CommitURLTestProbe(outboundTag, clearSeq, detourEpoch, target, nil, true, true)\n",
-                group_urltest_go,
-            )
-            group_urltest_text = replace_once(
-                group_urltest_text,
-                "\tconn, err := outbound.ListenPacket(ctx, destination)\n\tif err == nil {\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\ts.group.history.DeleteURLTestHistory(outbound.Tag())\n",
-                "\toutboundTag, target := realURLTestTarget(outbound, N.NetworkUDP)\n\tclearSeq, detourEpoch := s.group.history.URLTestGeneration(outboundTag, target)\n\tconn, err := outbound.ListenPacket(ctx, destination)\n\tif err == nil {\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\ts.group.history.CommitURLTestProbe(outboundTag, clearSeq, detourEpoch, target, nil, true, true)\n",
-                group_urltest_go,
-            )
-        if "b.deleted = append(b.deleted, tag)" in group_urltest_text:
-            group_urltest_text = replace_once(
-                group_urltest_text,
-                '\t\t\t\tif testResult.err != nil {\n\t\t\t\t\tif b.ctx.Err() != nil {\n\t\t\t\t\t\treturn nil, nil\n\t\t\t\t\t}\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)\n\t\t\t\t\tb.access.Lock()\n\t\t\t\t\tb.deleted = append(b.deleted, tag)\n\t\t\t\t\tb.access.Unlock()\n\t\t\t\t} else {\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")\n\t\t\t\t\tb.access.Lock()\n\t\t\t\t\tb.stored[tag] = &adapter.URLTestHistory{\n\t\t\t\t\t\tTime:  time.Now(),\n\t\t\t\t\t\tDelay: testResult.delay,\n\t\t\t\t\t}\n\t\t\t\t\tb.result[tag] = testResult.delay\n\t\t\t\t\tb.access.Unlock()\n\t\t\t\t}\n',
-                '\t\t\t\tif testResult.err != nil {\n\t\t\t\t\tif b.ctx.Err() != nil {\n\t\t\t\t\t\treturn nil, nil\n\t\t\t\t\t}\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)\n\t\t\t\t\tb.history.CommitURLTestProbe(tag, clearSeq, detourEpoch, detour, nil, true, false)\n\t\t\t\t} else {\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")\n\t\t\t\t\tif b.history.CommitURLTestProbe(tag, clearSeq, detourEpoch, detour, &adapter.URLTestHistory{\n\t\t\t\t\t\tTime:  time.Now(),\n\t\t\t\t\t\tDelay: testResult.delay,\n\t\t\t\t\t}, false, false) {\n\t\t\t\t\t\tb.access.Lock()\n\t\t\t\t\t\tb.result[tag] = testResult.delay\n\t\t\t\t\t\tb.access.Unlock()\n\t\t\t\t\t}\n\t\t\t\t}\n',
-                group_urltest_go,
-            )
-        else:
-            group_urltest_text = replace_once(
-                group_urltest_text,
-                '\t\t\t\tif testResult.err != nil {\n\t\t\t\t\tif b.ctx.Err() != nil {\n\t\t\t\t\t\treturn nil, nil\n\t\t\t\t\t}\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)\n\t\t\t\t\tb.history.DeleteURLTestHistory(tag)\n\t\t\t\t} else {\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")\n\t\t\t\t\tb.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{\n\t\t\t\t\t\tTime:  time.Now(),\n\t\t\t\t\t\tDelay: testResult.delay,\n\t\t\t\t\t})\n\t\t\t\t\tb.access.Lock()\n\t\t\t\t\tb.result[tag] = testResult.delay\n\t\t\t\t\tb.access.Unlock()\n\t\t\t\t}\n',
-                '\t\t\t\tif testResult.err != nil {\n\t\t\t\t\tif b.ctx.Err() != nil {\n\t\t\t\t\t\treturn nil, nil\n\t\t\t\t\t}\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)\n\t\t\t\t\tb.history.CommitURLTestProbe(tag, clearSeq, detourEpoch, detour, nil, true, true)\n\t\t\t\t} else {\n\t\t\t\t\tb.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")\n\t\t\t\t\tif b.history.CommitURLTestProbe(tag, clearSeq, detourEpoch, detour, &adapter.URLTestHistory{\n\t\t\t\t\t\tTime:  time.Now(),\n\t\t\t\t\t\tDelay: testResult.delay,\n\t\t\t\t\t}, false, true) {\n\t\t\t\t\t\tb.access.Lock()\n\t\t\t\t\t\tb.result[tag] = testResult.delay\n\t\t\t\t\t\tb.access.Unlock()\n\t\t\t\t\t}\n\t\t\t\t}\n',
-                group_urltest_go,
-            )
+        group_urltest_text = replace_once(
+            group_urltest_text,
+            "\t\tfailedAt: make(map[string]time.Time), //H\n",
+            "\t\tfailedAt: make(map[string]time.Time), //H\n\t\tprobes:   make(map[string]urlTestProbe),\n",
+            group_urltest_go,
+        )
+        group_urltest_text = replace_once(
+            group_urltest_text,
+            "\thistory.UpdateURLTestHistory(testBatch.stored, testBatch.outdated()) //H: not a result newer than the failure\n",
+            "\ttestBatch.commitHistory()\n",
+            group_urltest_go,
+        )
+        group_urltest_text = replace_once(
+            group_urltest_text,
+            "\t\tdefault:\n\t\t\thistory := b.history.LoadURLTestHistory(tag)\n\t\t\tif !force && history != nil && time.Since(history.Time) < interval {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tb.checked[tag] = true\n\t\t\tb.batch.Go(tag, func() (any, error) {\n",
+            "\t\tdefault:\n\t\t\tclearSeq, detourEpoch, ok := b.history.PrepareURLTestProbe(tag, detour)\n\t\t\tif !ok {\n\t\t\t\tb.checked[tag] = true\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\thistory := b.history.LoadURLTestHistory(tag)\n\t\t\tif !force && history != nil && time.Since(history.Time) < interval {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tb.checked[tag] = true\n\t\t\tb.access.Lock()\n\t\t\tb.probes[tag] = urlTestProbe{clearSeq: clearSeq, detourEpoch: detourEpoch, detour: detour}\n\t\t\tb.access.Unlock()\n\t\t\tb.batch.Go(tag, func() (any, error) {\n",
+            group_urltest_go,
+        )
+        group_urltest_text = replace_once(
+            group_urltest_text,
+            "\tconn, err := outbound.DialContext(ctx, network, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tif conn, ok := s.group.penaltyFailoverDial(ctx, network, destination, outbound, err); ok { //H: one more try through the best other member, before upstream's check: it moves the selection without closing live connections\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) {\n\t\ts.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))\n\t\ts.PerformUpdateCheck()\n\t}\n",
+            "\toutboundTag, target := realURLTestTarget(outbound, network)\n\tclearSeq, detourEpoch := s.group.history.URLTestGeneration(outboundTag, target)\n\tconn, err := outbound.DialContext(ctx, network, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tconn, ok, primaryCommitted := s.group.penaltyFailoverDialAt(ctx, network, destination, outbound, outboundTag, target, clearSeq, detourEpoch, err)\n\tif ok { //H: one more try through the best other member, before upstream's check: it moves the selection without closing live connections\n\t\treturn s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) && (primaryCommitted || (!isPathDeadDialError(err) && s.group.history.CommitURLTestProbe(outboundTag, clearSeq, detourEpoch, target, nil, true, true))) {\n\t\ts.PerformUpdateCheck()\n\t}\n",
+            group_urltest_go,
+        )
+        group_urltest_text = replace_once(
+            group_urltest_text,
+            "\tconn, err := outbound.ListenPacket(ctx, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tif conn, ok := s.group.penaltyFailoverListen(ctx, destination, outbound, err); ok { //H: as DialContext\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) {\n\t\ts.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))\n\t\ts.PerformUpdateCheck()\n\t}\n",
+            "\toutboundTag, target := realURLTestTarget(outbound, N.NetworkUDP)\n\tclearSeq, detourEpoch := s.group.history.URLTestGeneration(outboundTag, target)\n\tconn, err := outbound.ListenPacket(ctx, destination)\n\tif err == nil {\n\t\ts.group.penaltyReset(outbound.Tag()) //H: proof of life\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil\n\t}\n\ts.logger.ErrorContext(ctx, err)\n\tconn, ok, primaryCommitted := s.group.penaltyFailoverListenAt(ctx, destination, outbound, outboundTag, target, clearSeq, detourEpoch, err)\n\tif ok { //H: as DialContext\n\t\treturn s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil //H\n\t} //H\n\tif !E.IsClosedOrCanceled(err) && (primaryCommitted || (!isPathDeadDialError(err) && s.group.history.CommitURLTestProbe(outboundTag, clearSeq, detourEpoch, target, nil, true, true))) {\n\t\ts.PerformUpdateCheck()\n\t}\n",
+            group_urltest_go,
+        )
         group_urltest_text += (
+            "\ntype urlTestProbe struct {\n"
+            "\tclearSeq    uint64\n"
+            "\tdetourEpoch uint64\n"
+            "\tdetour      adapter.Outbound\n"
+            "}\n"
+            "\nfunc (b *urlTestBatch) commitHistory() {\n"
+            "\tb.access.Lock()\n"
+            "\tdefer b.access.Unlock()\n"
+            "\tfor _, tag := range b.deleted {\n"
+            "\t\tprobe := b.probes[tag]\n"
+            "\t\tif b.history.CommitURLTestProbe(tag, probe.clearSeq, probe.detourEpoch, probe.detour, &adapter.URLTestHistory{Time: b.failedAt[tag]}, true, false) {\n"
+            "\t\t\tdelete(b.result, tag)\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tfor tag, hist := range b.stored {\n"
+            "\t\tprobe := b.probes[tag]\n"
+            "\t\tif b.history.CommitURLTestProbe(tag, probe.clearSeq, probe.detourEpoch, probe.detour, hist, false, false) {\n"
+            "\t\t\tb.result[tag] = hist.Delay\n"
+            "\t\t} else if latest := b.history.LoadURLTestHistory(tag); latest != nil && latest.Delay != urltest.FailedDelay && latest.Time.After(hist.Time) {\n"
+            "\t\t\tb.result[tag] = latest.Delay\n"
+            "\t\t} else {\n"
+            "\t\t\tdelete(b.result, tag)\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}\n"
             "\nfunc realURLTestTarget(detour adapter.Outbound, network string) (string, adapter.Outbound) {\n"
             "\tfor {\n"
             "\t\tgroup, isGroup := detour.(adapter.OutboundGroup)\n"
@@ -474,62 +492,75 @@ if tailscale_endpoint_go.is_file():
     if "func (t *Endpoint) CanURLTest()" not in endpoint_text:
         endpoint_text = replace_once(
             endpoint_text,
-            '\t"github.com/sagernet/sing-box/common/dialer"\n',
-            '\t"github.com/sagernet/sing-box/common/dialer"\n\t"github.com/sagernet/sing-box/common/monitoring"\n',
+            '\t"github.com/sagernet/sing-box/common/iponly"\n',
+            '\t"github.com/sagernet/sing-box/common/iponly"\n\t"github.com/sagernet/sing-box/common/monitoring"\n',
             tailscale_endpoint_go,
         )
         endpoint_text = replace_once(
             endpoint_text,
-            "\tstarted             atomic.Bool\n\tsystemDialer        *dialer.DefaultDialer\n",
-            "\tstarted             atomic.Bool\n\turlTestEpoch        atomic.Uint64\n\tsystemDialer        *dialer.DefaultDialer\n",
+            "\tsuspended         atomic.Bool\n\tstarted           atomic.Bool\n",
+            "\tsuspended         atomic.Bool\n\tstarted           atomic.Bool\n\turlTestEpoch      atomic.Uint64\n\turlTestAccess     sync.Mutex\n\tlastExitNodeID    string\n",
             tailscale_endpoint_go,
         )
         endpoint_text = replace_once(
             endpoint_text,
-            "\tgo t.watchState(scope.Context())\n\tt.started.Store(true)\n",
-            '\tgo t.watchState(scope.Context())\n\tt.started.Store(true)\n\tif t.exitNode == "" && !t.CanURLTest() {\n\t\tt.notifyMonitoring()\n\t}\n',
+            "\tt.started.Store(true)\n\tscope.Add(func() error {\n\t\tt.started.Store(false)\n\t\treturn nil\n\t})\n",
+            "\tt.started.Store(true)\n\tt.syncMonitoringState(!t.CanURLTest())\n\tgo t.watchExitNode(scope.Context())\n\tscope.Add(func() error {\n\t\tt.started.Store(false)\n\t\tt.urlTestEpoch.Add(1)\n\t\treturn nil\n\t})\n",
             tailscale_endpoint_go,
         )
         endpoint_text = replace_once(
             endpoint_text,
-            "\tscope.Add(func() error {\n\t\tt.started.Store(false)\n\t\treturn nil\n\t})\n",
-            "\tscope.Add(func() error {\n\t\tt.started.Store(false)\n\t\tt.urlTestEpoch.Add(1)\n\t\treturn nil\n\t})\n",
+            "\treturn t.client.SetExitNode(ctx, stableID)\n",
+            "\terr := t.client.SetExitNode(ctx, stableID)\n\tif err == nil {\n\t\tt.syncMonitoringState(false)\n\t}\n\treturn err\n",
             tailscale_endpoint_go,
         )
         endpoint_text = replace_once(
             endpoint_text,
-            "\t_, err = t.server.ExportLocalBackend().EditPrefs(perfs)\n\treturn err\n}\n\nfunc (t *Endpoint) SetTailscaleExitNode(",
-            "\t_, err = t.server.ExportLocalBackend().EditPrefs(perfs)\n\tif err == nil {\n\t\tt.notifyMonitoring()\n\t}\n\treturn err\n}\n\nfunc (t *Endpoint) SetTailscaleExitNode(",
-            tailscale_endpoint_go,
-        )
-        endpoint_text = replace_once(
-            endpoint_text,
-            '\t_, err := t.server.ExportLocalBackend().EditPrefs(perfs)\n\tif err != nil {\n\t\treturn E.Cause(err, "update prefs")\n\t}\n\treturn nil\n}\n\nfunc (t *Endpoint) Logout(',
-            '\t_, err := t.server.ExportLocalBackend().EditPrefs(perfs)\n\tif err != nil {\n\t\treturn E.Cause(err, "update prefs")\n\t}\n\tt.notifyMonitoring()\n\treturn nil\n}\n\nfunc (t *Endpoint) Logout(',
-            tailscale_endpoint_go,
-        )
-        endpoint_text = replace_once(
-            endpoint_text,
-            '\terr := common.Must1(t.server.LocalClient()).Logout(ctx)\n\tif err != nil {\n\t\treturn E.Cause(err, "tailscale logout")\n\t}\n',
-            '\terr := common.Must1(t.server.LocalClient()).Logout(ctx)\n\tif err != nil {\n\t\treturn E.Cause(err, "tailscale logout")\n\t}\n\tdefer t.notifyMonitoring()\n',
+            '\terr := t.client.Logout(ctx)\n\tif err != nil {\n\t\treturn E.Cause(err, "tailscale logout")\n\t}\n\treturn nil\n',
+            '\terr := t.client.Logout(ctx)\n\tif err != nil {\n\t\treturn E.Cause(err, "tailscale logout")\n\t}\n\tt.syncMonitoringState(false)\n\treturn nil\n',
             tailscale_endpoint_go,
         )
         endpoint_text += (
-            "\nfunc (t *Endpoint) CanURLTest() bool {\n"
-            "\tlocalBackend := t.localBackend.Load()\n"
-            "\tif localBackend == nil {\n"
-            "\t\treturn false\n"
+            "\nfunc (t *Endpoint) activeExitNodeID() string {\n"
+            "\tif !t.started.Load() || t.client == nil {\n"
+            '\t\treturn ""\n'
             "\t}\n"
-            "\tprefs := localBackend.Prefs()\n"
-            '\treturn prefs.Valid() && (prefs.ExitNodeID() != "" || prefs.ExitNodeIP().IsValid())\n'
+            "\tsnapshot := t.client.Snapshot()\n"
+            "\tif snapshot == nil || snapshot.ExitNode == nil {\n"
+            '\t\treturn ""\n'
+            "\t}\n"
+            '\treturn cmp.Or(snapshot.ExitNode.StableID, "active")\n'
+            "}\n"
+            "\nfunc (t *Endpoint) CanURLTest() bool {\n"
+            '\treturn t.activeExitNodeID() != ""\n'
             "}\n"
             "\nfunc (t *Endpoint) URLTestEpoch() uint64 {\n"
             "\treturn t.urlTestEpoch.Load()\n"
             "}\n"
-            "\nfunc (t *Endpoint) notifyMonitoring() {\n"
+            "\nfunc (t *Endpoint) syncMonitoringState(forceNotify bool) {\n"
+            "\tt.urlTestAccess.Lock()\n"
+            "\texitNodeID := t.activeExitNodeID()\n"
+            "\tchanged := exitNodeID != t.lastExitNodeID\n"
+            "\tt.lastExitNodeID = exitNodeID\n"
+            "\tif !changed && !forceNotify {\n"
+            "\t\tt.urlTestAccess.Unlock()\n"
+            "\t\treturn\n"
+            "\t}\n"
             "\tt.urlTestEpoch.Add(1)\n"
+            "\tt.urlTestAccess.Unlock()\n"
             "\tif monitor := monitoring.Get(t.ctx); monitor != nil {\n"
             "\t\tmonitor.ResetURLTestFor(t)\n"
+            "\t}\n"
+            "}\n"
+            "\nfunc (t *Endpoint) watchExitNode(ctx context.Context) {\n"
+            "\tfor {\n"
+            "\t\tsnapshot := t.client.Snapshot()\n"
+            "\t\tt.syncMonitoringState(false)\n"
+            "\t\tselect {\n"
+            "\t\tcase <-ctx.Done():\n"
+            "\t\t\treturn\n"
+            "\t\tcase <-snapshot.Changed:\n"
+            "\t\t}\n"
             "\t}\n"
             "}\n"
         )
@@ -553,49 +584,29 @@ if monitoring_registry_carry_go.is_file():
             monitoring_registry_carry_go,
         )
         monitoring_registry_carry_go.write_text(carry_text)
-elif monitoring_registry_go.is_file():
-    registry_text = monitoring_registry_go.read_text()
-    if "state.resetSeq = old.resetSeq" not in registry_text:
-        registry_text = replace_once(
-            registry_text,
-            "\t\t\tif old.outbound == outbound {\n\t\t\t\tstate.invalid = old.invalid\n",
-            "\t\t\tif old.outbound == outbound {\n\t\t\t\tstate.resetSeq = old.resetSeq\n\t\t\t\tstate.takeRunningTestLocked(old)\n\t\t\t\tstate.invalid = old.invalid\n",
-            monitoring_registry_go,
-        )
-        monitoring_registry_go.write_text(registry_text)
 
 if monitoring_registry_go.is_file():
     registry_text = monitoring_registry_go.read_text()
     if "state.resetSeq = old.resetSeq + 1" not in registry_text:
-        if "\t\t\t} else {\n\t\t\t\tstate.history = old.history\n" in registry_text:
-            registry_text = replace_once(
-                registry_text,
-                "\t\t\t} else {\n\t\t\t\tstate.history = old.history\n",
-                "\t\t\t} else {\n\t\t\t\tstate.resetSeq = old.resetSeq + 1\n\t\t\t\tstate.history = old.history\n",
-                monitoring_registry_go,
-            )
-        else:
-            registry_text = replace_once(
-                registry_text,
-                "\t\t\t} else {\n\t\t\t\tstate.from_cache = state.history.Delay != 0\n",
-                "\t\t\t} else {\n\t\t\t\tstate.resetSeq = old.resetSeq + 1\n\t\t\t\tstate.from_cache = state.history.Delay != 0\n",
-                monitoring_registry_go,
-            )
+        registry_text = replace_once(
+            registry_text,
+            "\t\t\t} else {\n\t\t\t\tstate.history = old.history\n",
+            "\t\t\t} else {\n\t\t\t\tstate.resetSeq = old.resetSeq + 1\n\t\t\t\tstate.history = old.history\n",
+            monitoring_registry_go,
+        )
+        registry_text = replace_once(
+            registry_text,
+            "\t\t} else if _, isGroup := outbound.(adapter.OutboundGroup); !isGroup {\n",
+            "\t\t} else if _, isGroup := outbound.(adapter.OutboundGroup); !isGroup && canURLTest(outbound) {\n",
+            monitoring_registry_go,
+        )
     if "m.resetAccess.Lock()" not in registry_text:
-        if "carryLate(previous, registry)" in registry_text:
-            registry_text = replace_once(
-                registry_text,
-                "func (m *OutboundMonitoring) Reload() error {\n\tm.reloadAccess.Lock()\n\tdefer m.reloadAccess.Unlock()\n\tprevious := m.reg()\n\tregistry, err := m.buildRegistry(previous)\n\tif err != nil {\n\t\treturn err\n\t}\n\tm.registry.Store(registry)\n\tcarryLate(previous, registry)\n",
-                "func (m *OutboundMonitoring) Reload() error {\n\tm.reloadAccess.Lock()\n\tdefer m.reloadAccess.Unlock()\n\tm.resetAccess.Lock()\n\tprevious := m.reg()\n\tregistry, err := m.buildRegistry(previous)\n\tif err != nil {\n\t\tm.resetAccess.Unlock()\n\t\treturn err\n\t}\n\tm.registry.Store(registry)\n\tcarryLate(previous, registry)\n\tclearedDisabled := m.purgeDisabledLocked(previous, registry)\n\tm.resetAccess.Unlock()\n\tif clearedDisabled {\n\t\tif notifier, ok := m.history.(interface{ NotifyUpdated() }); ok {\n\t\t\tnotifier.NotifyUpdated()\n\t\t}\n\t\tif m.cache != nil && m.cacheDirty.Load() {\n\t\t\t_ = m.saveHistory()\n\t\t}\n\t}\n",
-                monitoring_registry_go,
-            )
-        else:
-            registry_text = replace_once(
-                registry_text,
-                "func (m *OutboundMonitoring) Reload() error {\n\tm.reloadAccess.Lock()\n\tdefer m.reloadAccess.Unlock()\n\tprevious := m.reg()\n\tregistry, err := m.buildRegistry(previous)\n\tif err != nil {\n\t\treturn err\n\t}\n\tm.registry.Store(registry)\n",
-                "func (m *OutboundMonitoring) Reload() error {\n\tm.reloadAccess.Lock()\n\tdefer m.reloadAccess.Unlock()\n\tm.resetAccess.Lock()\n\tprevious := m.reg()\n\tregistry, err := m.buildRegistry(previous)\n\tif err != nil {\n\t\tm.resetAccess.Unlock()\n\t\treturn err\n\t}\n\tm.registry.Store(registry)\n\tclearedDisabled := m.purgeDisabledLocked(previous, registry)\n\tm.resetAccess.Unlock()\n\tif clearedDisabled {\n\t\tif notifier, ok := m.history.(interface{ NotifyUpdated() }); ok {\n\t\t\tnotifier.NotifyUpdated()\n\t\t}\n\t\tif m.cache != nil && m.cacheDirty.Load() {\n\t\t\t_ = m.saveHistory()\n\t\t}\n\t}\n",
-                monitoring_registry_go,
-            )
+        registry_text = replace_once(
+            registry_text,
+            "func (m *OutboundMonitoring) Reload() error {\n\tm.reloadAccess.Lock()\n\tdefer m.reloadAccess.Unlock()\n\tprevious := m.reg()\n\tregistry, err := m.buildRegistry(previous)\n\tif err != nil {\n\t\treturn err\n\t}\n\tm.registry.Store(registry)\n\tcarryLate(previous, registry)\n",
+            "func (m *OutboundMonitoring) Reload() error {\n\tm.reloadAccess.Lock()\n\tdefer m.reloadAccess.Unlock()\n\tm.resetAccess.Lock()\n\tprevious := m.reg()\n\tregistry, err := m.buildRegistry(previous)\n\tif err != nil {\n\t\tm.resetAccess.Unlock()\n\t\treturn err\n\t}\n\tm.registry.Store(registry)\n\tcarryLate(previous, registry)\n\tclearedDisabled := m.purgeDisabledLocked(previous, registry)\n\tm.resetAccess.Unlock()\n\tif clearedDisabled {\n\t\tif notifier, ok := m.history.(interface{ NotifyUpdated() }); ok {\n\t\t\tnotifier.NotifyUpdated()\n\t\t}\n\t\tif m.cache != nil && m.cacheDirty.Load() {\n\t\t\t_ = m.saveHistory()\n\t\t}\n\t}\n",
+            monitoring_registry_go,
+        )
         monitoring_registry_go.write_text(registry_text)
 
 monitoring_ipv6_go = Path("common/monitoring/h_ipv6.go")
@@ -632,28 +643,12 @@ if monitoring_settle_go.is_file():
             "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tresetLocked = false\n\tm.resetAccess.RUnlock()\n\tm.emitGroupEvent(groupTags)\n",
             monitoring_settle_go,
         )
-        v5_interim_store = "\tif !tentative {\n\t\tm.history.StoreURLTestHistory(task.outboundTag, &state.history)\n\t}\n"
-        if v5_interim_store in settle_text:
-            settle_text = replace_once(
-                settle_text,
-                v5_interim_store,
-                "\tif !tentative {\n\t\tm.storeHistory(task.outboundTag, state.history)\n\t}\n",
-                monitoring_settle_go,
-            )
-        if "recorded := m.withCurrent(" in settle_text:
-            settle_text = replace_once(
-                settle_text,
-                "\trecorded := m.withCurrent(state, func(current *outboundState) {\n\t\tif err != nil {\n\t\t\tcurrent.answeredConn.Store(false)\n\t\t}\n\t\tm.applyResult(outcome)\n\t})\n\tif !recorded { // a reload removed or replaced it: this is the old instance's result\n\t\tm.handResult(task, outcome)\n\t\treturn\n\t}\n",
-                "\tapplied := false\n\trecorded := m.withCurrent(state, func(current *outboundState) {\n\t\tapplied = m.applyResult(outcome) != nil\n\t})\n\tif !recorded || !applied {\n\t\toutcome.history = adapter.URLTestHistory{Time: time.Now(), Delay: TimeoutDelay}\n\t\toutcome.err = errNotRegistered\n\t\tm.handResult(task, outcome)\n\t\treturn\n\t}\n",
-                monitoring_settle_go,
-            )
-        else:
-            settle_text = replace_once(
-                settle_text,
-                "\tm.applyResult(outcome)\n\tm.keepTopNoted(task.outboundTag)\n",
-                "\tif m.applyResult(outcome) == nil {\n\t\toutcome.history = adapter.URLTestHistory{Time: time.Now(), Delay: TimeoutDelay}\n\t\toutcome.err = errNotRegistered\n\t\tm.handResult(task, outcome)\n\t\treturn\n\t}\n\tm.keepTopNoted(task.outboundTag)\n",
-                monitoring_settle_go,
-            )
+        settle_text = replace_once(
+            settle_text,
+            "\trecorded := m.withCurrent(state, func(current *outboundState) {\n\t\tif err != nil {\n\t\t\tcurrent.answeredConn.Store(false)\n\t\t}\n\t\tm.applyResult(outcome)\n\t})\n\tif !recorded { // a reload removed or replaced it: this is the old instance's result\n\t\tm.handResult(task, outcome)\n\t\treturn\n\t}\n",
+            "\tapplied := false\n\trecorded := m.withCurrent(state, func(current *outboundState) {\n\t\tapplied = m.applyResult(outcome) != nil\n\t})\n\tif !recorded || !applied {\n\t\toutcome.history = adapter.URLTestHistory{Time: time.Now(), Delay: TimeoutDelay}\n\t\toutcome.err = errNotRegistered\n\t\tm.handResult(task, outcome)\n\t\treturn\n\t}\n",
+            monitoring_settle_go,
+        )
         monitoring_settle_go.write_text(settle_text)
 
 monitoring_join_go = Path("common/monitoring/h_join.go")
@@ -674,41 +669,263 @@ if monitoring_exit_ip_go.is_file():
     if "learnIpInfoAt(" not in exit_ip_text:
         exit_ip_text = replace_once(
             exit_ip_text,
-            "func (m *OutboundMonitoring) learnIpInfo(tag string, out *outboundState, due bool, hold func()) {\n\tif !due {\n\t\tm.learnServerIpInfo(tag, out, nil) // holds it on its own, before the test lets it go\n\t\thold()\n\t\treturn\n\t}\n\tif _, running := m.ipLookingUp.LoadOrStore(out.outbound, struct{}{}); running {\n\t\thold()\n\t\treturn // its end learns the server too\n\t}\n\tgo func() {\n\t\tdefer hold()\n\t\tinfo := m.lookUpExit(tag, out)\n\t\tm.ipLookingUp.Delete(out.outbound)\n\t\tif info != nil {\n\t\t\tm.recordExitIpInfo(tag, out, info)\n\t\t\tm.saveLateIpInfo()\n\t\t}\n\t\tif m.ctx.Err() != nil {\n\t\t\treturn\n\t\t}\n\t\t// a hot reload meanwhile replaced it: the server to learn is the new one's\n\t\tif state, registered := m.reg().outbounds[tag]; !registered || state.outbound != out.outbound {\n\t\t\treturn\n\t\t}\n\t\tm.learnServerIpInfo(tag, out, info) // the exit tells whether the server is it; held still\n\t}()\n}",
-            "func (m *OutboundMonitoring) learnIpInfo(tag string, out *outboundState, due bool, hold func()) {\n\tout.mu.Lock()\n\tseq := out.resetSeq\n\tout.mu.Unlock()\n\tm.learnIpInfoAt(tag, out, seq, due, hold)\n}\n\nfunc (m *OutboundMonitoring) learnIpInfoAt(tag string, out *outboundState, seq uint64, due bool, hold func()) {\n\tif !due {\n\t\tm.learnServerIpInfoAt(tag, out, seq, nil) // holds it on its own, before the test lets it go\n\t\thold()\n\t\treturn\n\t}\n\tfor {\n\t\tprev, running := m.ipLookingUp.LoadOrStore(out.outbound, seq)\n\t\tif !running {\n\t\t\tbreak\n\t\t}\n\t\tif prevSeq, ok := prev.(uint64); ok && prevSeq >= seq {\n\t\t\thold()\n\t\t\treturn // its end learns the server too\n\t\t}\n\t\tif m.ipLookingUp.CompareAndSwap(out.outbound, prev, seq) {\n\t\t\tbreak\n\t\t}\n\t}\n\tgo func() {\n\t\tdefer hold()\n\t\tinfo := m.lookUpExitAt(tag, out, seq)\n\t\tm.ipLookingUp.CompareAndDelete(out.outbound, seq)\n\t\trecorded := false\n\t\tif info != nil {\n\t\t\trecorded = m.recordExitIpInfoAt(tag, out, seq, info)\n\t\t\tif recorded {\n\t\t\t\tm.saveLateIpInfo()\n\t\t\t}\n\t\t} else if state, registered := m.reg().outbounds[tag]; registered && state.outbound == out.outbound && canURLTest(state.outbound) {\n\t\t\tstate.mu.Lock()\n\t\t\trecorded = state.resetSeq == seq\n\t\t\tstate.mu.Unlock()\n\t\t}\n\t\tif m.ctx.Err() != nil || !recorded {\n\t\t\treturn\n\t\t}\n\t\tm.learnServerIpInfoAt(tag, out, seq, info) // the exit tells whether the server is it; held still\n\t}()\n}",
+            "func (m *OutboundMonitoring) learnIpInfo(tag string, out *outboundState, due bool, hold func()) {\n"
+            "\tq := &m.ipWaiting\n"
+            "\tif m.pause != nil && m.pause.IsDevicePaused() {\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tq.access.Lock()\n"
+            "\tif q.asleep || m.ctx.Err() != nil {\n"
+            "\t\tq.access.Unlock()\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tif q.awake == nil {\n"
+            "\t\tq.awake, q.cancel = context.WithCancel(m.ctx)\n"
+            "\t}\n"
+            "\tctx := q.awake\n"
+            "\tif !due {\n"
+            "\t\tq.access.Unlock()\n"
+            "\t\tm.learnServerIpInfo(ctx, tag, out, nil)\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tlookup := ipLookup{ctx, tag, out}\n"
+            "\t_, running := m.ipLookingUp.LoadOrStore(out.outbound, ctx)\n"
+            "\tqueued := !running && q.add(m.ipLookups, lookup)\n"
+            "\tq.access.Unlock()\n"
+            "\tif running || queued {\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tgo m.runIpLookup(lookup, hold)\n"
+            "}\n",
+            "func (m *OutboundMonitoring) learnIpInfo(tag string, out *outboundState, due bool, hold func()) {\n"
+            "\tout.mu.Lock()\n"
+            "\tseq := out.resetSeq\n"
+            "\tout.mu.Unlock()\n"
+            "\tm.learnIpInfoAt(tag, out, seq, due, hold)\n"
+            "}\n"
+            "\nfunc (m *OutboundMonitoring) learnIpInfoAt(tag string, out *outboundState, seq uint64, due bool, hold func()) {\n"
+            "\tif !canURLTest(out.outbound) || (m.pause != nil && m.pause.IsDevicePaused()) {\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tq := &m.ipWaiting\n"
+            "\tq.access.Lock()\n"
+            "\tif q.asleep || m.ctx.Err() != nil {\n"
+            "\t\tq.access.Unlock()\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tif q.awake == nil {\n"
+            "\t\tq.awake, q.cancel = context.WithCancel(m.ctx)\n"
+            "\t}\n"
+            "\tctx := q.awake\n"
+            "\tif !due {\n"
+            "\t\tq.access.Unlock()\n"
+            "\t\tm.learnServerIpInfoAt(ctx, tag, out, seq, nil)\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tlookup := ipLookup{ctx, tag, out, seq}\n"
+            "\ttoken := ipLookupToken{ctx: ctx, seq: seq}\n"
+            "\trunning := false\n"
+            "\tfor {\n"
+            "\t\tprev, loaded := m.ipLookingUp.LoadOrStore(out.outbound, token)\n"
+            "\t\tif !loaded {\n"
+            "\t\t\tbreak\n"
+            "\t\t}\n"
+            "\t\tif prevToken, ok := prev.(ipLookupToken); ok && prevToken.ctx == ctx && prevToken.seq >= seq {\n"
+            "\t\t\trunning = true\n"
+            "\t\t\tbreak\n"
+            "\t\t}\n"
+            "\t\tif m.ipLookingUp.CompareAndSwap(out.outbound, prev, token) {\n"
+            "\t\t\tbreak\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tqueued := !running && q.add(m.ipLookups, lookup)\n"
+            "\tq.access.Unlock()\n"
+            "\tif running || queued {\n"
+            "\t\thold()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tgo m.runIpLookup(lookup, hold)\n"
+            "}\n",
             monitoring_exit_ip_go,
         )
         exit_ip_text = replace_once(
             exit_ip_text,
-            "func (m *OutboundMonitoring) lookUpExit(tag string, out *outboundState) *ipinfo.IpInfo {\n\tselect {\n\tcase m.ipLookups <- struct{}{}:\n\t\tdefer func() { <-m.ipLookups }()\n\tcase <-m.ctx.Done():\n\t\treturn nil\n\t}\n",
-            "func (m *OutboundMonitoring) lookUpExit(tag string, out *outboundState) *ipinfo.IpInfo {\n\tout.mu.Lock()\n\tseq := out.resetSeq\n\tout.mu.Unlock()\n\treturn m.lookUpExitAt(tag, out, seq)\n}\n\nfunc (m *OutboundMonitoring) lookUpExitAt(tag string, out *outboundState, seq uint64) *ipinfo.IpInfo {\n\tisCurrent := func() bool {\n\t\tstate, registered := m.reg().outbounds[tag]\n\t\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil || !canURLTest(state.outbound) {\n\t\t\treturn false\n\t\t}\n\t\tstate.mu.Lock()\n\t\tsame := state.resetSeq == seq\n\t\tstate.mu.Unlock()\n\t\treturn same\n\t}\n\tif !isCurrent() {\n\t\treturn nil\n\t}\n\tselect {\n\tcase m.ipLookups <- struct{}{}:\n\t\tdefer func() { <-m.ipLookups }()\n\tcase <-m.ctx.Done():\n\t\treturn nil\n\t}\n\tif !isCurrent() {\n\t\treturn nil\n\t}\n",
+            "type ipLookup struct {\n\tctx context.Context\n\ttag string\n\tout *outboundState\n}\n",
+            "type ipLookup struct {\n\tctx context.Context\n\ttag string\n\tout *outboundState\n\tseq uint64\n}\n\ntype ipLookupToken struct {\n\tctx context.Context\n\tseq uint64\n}\n",
             monitoring_exit_ip_go,
         )
         exit_ip_text = replace_once(
             exit_ip_text,
-            "func (m *OutboundMonitoring) recordExitIpInfo(tag string, out *outboundState, info *ipinfo.IpInfo) {\n\t// the state of now: a hot reload meanwhile gave every outbound a new one (buildRegistry), and\n\t// what is written to the old one is lost\n\tstate, registered := m.reg().outbounds[tag]\n\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil {\n\t\treturn // removed or replaced meanwhile: the answer is about the old one's exit\n\t}\n\tstate.mu.Lock()\n",
-            "func (m *OutboundMonitoring) recordExitIpInfo(tag string, out *outboundState, info *ipinfo.IpInfo) {\n\tstate, registered := m.reg().outbounds[tag]\n\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil {\n\t\treturn\n\t}\n\tstate.mu.Lock()\n\tseq := state.resetSeq\n\tstate.mu.Unlock()\n\tm.recordExitIpInfoAt(tag, out, seq, info)\n}\n\nfunc (m *OutboundMonitoring) recordExitIpInfoAt(tag string, out *outboundState, seq uint64, info *ipinfo.IpInfo) bool {\n\tm.resetAccess.RLock()\n\tresetLocked := true\n\tdefer func() {\n\t\tif resetLocked {\n\t\t\tm.resetAccess.RUnlock()\n\t\t}\n\t}()\n\t// the state of now: a hot reload meanwhile gave every outbound a new one (buildRegistry), and\n\t// what is written to the old one is lost\n\tstate, registered := m.reg().outbounds[tag]\n\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil || !canURLTest(state.outbound) {\n\t\treturn false // removed or replaced meanwhile: the answer is about the old one's exit\n\t}\n\tstate.mu.Lock()\n\tif state.resetSeq != seq {\n\t\tstate.mu.Unlock()\n\t\treturn false\n\t}\n",
+            "func (m *OutboundMonitoring) runIpLookup(lookup ipLookup, hold func()) {\n"
+            "\tdefer hold()\n"
+            "\ttag, out := lookup.tag, lookup.out\n"
+            "\tinfo := m.lookUpExit(lookup.ctx, tag, out)\n"
+            "\tm.ipLookingUp.CompareAndDelete(out.outbound, lookup.ctx)\n"
+            "\tif lookup.ctx.Err() != nil {\n"
+            "\t\tinfo = nil\n"
+            "\t}\n"
+            "\tif info != nil {\n"
+            "\t\tm.recordExitIpInfo(lookup.ctx, tag, out, info)\n"
+            "\t}\n"
+            "\tm.nextIpLookup()\n"
+            "\tif info != nil {\n"
+            "\t\tm.saveLateIpInfo()\n"
+            "\t}\n"
+            "\tif lookup.ctx.Err() != nil {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tif !m.registeredNow(tag, out) {\n"
+            "\t\treturn // a hot reload meanwhile replaced it: the server to learn is the new one's\n"
+            "\t}\n"
+            "\tm.learnServerIpInfo(lookup.ctx, tag, out, info) // the exit tells whether the server is it; held still\n"
+            "}\n",
+            "func (m *OutboundMonitoring) runIpLookup(lookup ipLookup, hold func()) {\n"
+            "\tdefer hold()\n"
+            "\ttag, out, seq := lookup.tag, lookup.out, lookup.seq\n"
+            "\ttoken := ipLookupToken{ctx: lookup.ctx, seq: seq}\n"
+            "\tinfo := m.lookUpExitAt(lookup.ctx, tag, out, seq)\n"
+            "\tm.ipLookingUp.CompareAndDelete(out.outbound, token)\n"
+            "\tif lookup.ctx.Err() != nil {\n"
+            "\t\tinfo = nil\n"
+            "\t}\n"
+            "\trecorded := false\n"
+            "\tif info != nil {\n"
+            "\t\trecorded = m.recordExitIpInfoAt(lookup.ctx, tag, out, seq, info)\n"
+            "\t} else {\n"
+            "\t\trecorded = m.currentAt(tag, out, seq)\n"
+            "\t}\n"
+            "\tm.nextIpLookup()\n"
+            "\tif info != nil && recorded {\n"
+            "\t\tm.saveLateIpInfo()\n"
+            "\t}\n"
+            "\tif lookup.ctx.Err() != nil || !recorded {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tm.learnServerIpInfoAt(lookup.ctx, tag, out, seq, info) // the exit tells whether the server is it; held still\n"
+            "}\n",
             monitoring_exit_ip_go,
         )
         exit_ip_text = replace_once(
             exit_ip_text,
-            "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tm.cacheDirty.Store(true)\n",
-            "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tresetLocked = false\n\tm.resetAccess.RUnlock()\n\tm.cacheDirty.Store(true)\n",
+            "\t\tif lookup.ctx.Err() == nil && m.registeredNow(lookup.tag, lookup.out) {\n"
+            "\t\t\tgo m.runIpLookup(lookup, adapter.AcquireOutbound(lookup.out.outbound))\n"
+            "\t\t\treturn\n"
+            "\t\t}\n"
+            "\t\tm.ipLookingUp.CompareAndDelete(lookup.out.outbound, lookup.ctx) // closed, asleep or replaced while it waited\n",
+            "\t\tif lookup.ctx.Err() == nil && m.currentAt(lookup.tag, lookup.out, lookup.seq) {\n"
+            "\t\t\tgo m.runIpLookup(lookup, adapter.AcquireOutbound(lookup.out.outbound))\n"
+            "\t\t\treturn\n"
+            "\t\t}\n"
+            "\t\tm.ipLookingUp.CompareAndDelete(lookup.out.outbound, ipLookupToken{ctx: lookup.ctx, seq: lookup.seq}) // closed, asleep or replaced while it waited\n",
             monitoring_exit_ip_go,
         )
         exit_ip_text = replace_once(
             exit_ip_text,
-            "\tm.keepTopCountryLearned(tag, out.outbound, country)\n}\n",
-            "\tm.keepTopCountryLearned(tag, out.outbound, country)\n\treturn true\n}\n",
+            "func (m *OutboundMonitoring) registeredNow(tag string, out *outboundState) bool {\n"
+            "\tstate, registered := m.reg().outbounds[tag]\n"
+            "\treturn registered && state.outbound == out.outbound\n"
+            "}\n",
+            "func (m *OutboundMonitoring) currentAt(tag string, out *outboundState, seq uint64) bool {\n"
+            "\tstate, registered := m.reg().outbounds[tag]\n"
+            "\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil || !canURLTest(state.outbound) {\n"
+            "\t\treturn false\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\tsame := state.resetSeq == seq\n"
+            "\tstate.mu.Unlock()\n"
+            "\treturn same\n"
+            "}\n",
             monitoring_exit_ip_go,
         )
-        if "\tif m.cacheDirty.Swap(false) {\n\t\tm.saveHistory()\n\t}\n" in exit_ip_text:
-            exit_ip_text = replace_once(
-                exit_ip_text,
-                "\tif m.cacheDirty.Swap(false) {\n\t\tm.saveHistory()\n\t}\n",
-                "\tif m.cacheDirty.Load() {\n\t\tm.saveHistory()\n\t}\n",
-                monitoring_exit_ip_go,
-            )
+        exit_ip_text = replace_once(
+            exit_ip_text,
+            "func (m *OutboundMonitoring) lookUpExit(parent context.Context, tag string, out *outboundState) *ipinfo.IpInfo {\n"
+            "\tctx, cancel := context.WithTimeout(parent, ipinfo.LookupTries*m.timeoutFactor(out.outbound)*m.urlTestTimeout)\n",
+            "func (m *OutboundMonitoring) lookUpExit(parent context.Context, tag string, out *outboundState) *ipinfo.IpInfo {\n"
+            "\tout.mu.Lock()\n"
+            "\tseq := out.resetSeq\n"
+            "\tout.mu.Unlock()\n"
+            "\treturn m.lookUpExitAt(parent, tag, out, seq)\n"
+            "}\n"
+            "\nfunc (m *OutboundMonitoring) lookUpExitAt(parent context.Context, tag string, out *outboundState, seq uint64) *ipinfo.IpInfo {\n"
+            "\tif !m.currentAt(tag, out, seq) {\n"
+            "\t\treturn nil\n"
+            "\t}\n"
+            "\tctx, cancel := context.WithTimeout(parent, ipinfo.LookupTries*m.timeoutFactor(out.outbound)*m.urlTestTimeout)\n",
+            monitoring_exit_ip_go,
+        )
+        exit_ip_text = replace_once(
+            exit_ip_text,
+            "func (m *OutboundMonitoring) recordExitIpInfo(ctx context.Context, tag string, out *outboundState, info *ipinfo.IpInfo) {\n"
+            "\t// the state of now: a hot reload meanwhile gave every outbound a new one (buildRegistry), and\n"
+            "\t// what is written to the old one is lost\n"
+            "\tstate, registered := m.reg().outbounds[tag]\n"
+            "\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil {\n"
+            "\t\treturn // removed or replaced meanwhile: the answer is about the old one's exit\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\t// Sleep cancels this context before wake can start a newer lookup.\n"
+            "\tif ctx.Err() != nil {\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\treturn\n"
+            "\t}\n",
+            "func (m *OutboundMonitoring) recordExitIpInfo(ctx context.Context, tag string, out *outboundState, info *ipinfo.IpInfo) {\n"
+            "\tstate, registered := m.reg().outbounds[tag]\n"
+            "\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\tseq := state.resetSeq\n"
+            "\tstate.mu.Unlock()\n"
+            "\tm.recordExitIpInfoAt(ctx, tag, out, seq, info)\n"
+            "}\n"
+            "\nfunc (m *OutboundMonitoring) recordExitIpInfoAt(ctx context.Context, tag string, out *outboundState, seq uint64, info *ipinfo.IpInfo) bool {\n"
+            "\tm.resetAccess.RLock()\n"
+            "\tresetLocked := true\n"
+            "\tdefer func() {\n"
+            "\t\tif resetLocked {\n"
+            "\t\t\tm.resetAccess.RUnlock()\n"
+            "\t\t}\n"
+            "\t}()\n"
+            "\t// the state of now: a hot reload meanwhile gave every outbound a new one (buildRegistry), and\n"
+            "\t// what is written to the old one is lost\n"
+            "\tstate, registered := m.reg().outbounds[tag]\n"
+            "\tif !registered || state.outbound != out.outbound || m.ctx.Err() != nil || !canURLTest(state.outbound) {\n"
+            "\t\treturn false // removed or replaced meanwhile: the answer is about the old one's exit\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\t// Sleep cancels this context before wake can start a newer lookup.\n"
+            "\tif ctx.Err() != nil || state.resetSeq != seq {\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\treturn false\n"
+            "\t}\n",
+            monitoring_exit_ip_go,
+        )
+        exit_ip_text = replace_once(
+            exit_ip_text,
+            "\tgroupTags := state.groupTags\n\thistory := state.history\n\tstate.mu.Unlock()\n\tm.cacheDirty.Store(true)\n",
+            "\tgroupTags := state.groupTags\n\thistory := state.history\n\tstate.mu.Unlock()\n\tresetLocked = false\n\tm.resetAccess.RUnlock()\n\tm.cacheDirty.Store(true)\n",
+            monitoring_exit_ip_go,
+        )
+        exit_ip_text = replace_once(
+            exit_ip_text,
+            "\tm.keepTopPlaceLearned(tag, out.outbound, history)\n}\n",
+            "\tm.keepTopPlaceLearned(tag, out.outbound, history)\n\treturn true\n}\n",
+            monitoring_exit_ip_go,
+        )
+        exit_ip_text = replace_once(
+            exit_ip_text,
+            "\tif m.cacheDirty.Swap(false) {\n\t\tm.saveHistory()\n\t}\n",
+            "\tif m.cacheDirty.Load() {\n\t\tm.saveHistory()\n\t}\n",
+            monitoring_exit_ip_go,
+        )
         monitoring_exit_ip_go.write_text(exit_ip_text)
 
 monitoring_keep_top_go = Path("common/monitoring/h_keep_top.go")
@@ -728,44 +945,191 @@ monitoring_failure_check_go = Path("common/monitoring/h_failure_check.go")
 if monitoring_failure_check_go.is_file():
     failure_check_text = monitoring_failure_check_go.read_text()
     if "m.resetAccess.RLock()" not in failure_check_text:
-        if "state.answeredConn.Store(true)" in failure_check_text:
-            failure_check_text = replace_once(
-                failure_check_text,
-                'func (m *OutboundMonitoring) ObserveDial(outboundTag string, destination string, err error) {\n\tif err == nil {\n\t\tif state := m.getState(outboundTag); state != nil && !state.answeredConn.Load() {\n\t\t\tstate.answeredConn.Store(true) // see asksAgain\n\t\t}\n\t}\n\tcheck := m.failureCheck.Load()\n\tif check == nil || outboundTag == "" {\n\t\treturn\n\t}\n\tif err == nil {\n\t\tm.answered.add(destination)\n\t\tif m.answersOnlyPing(destination) {\n\t\t\treturn // no more than its URL test says\n\t\t}\n\t\tif state := m.getState(outboundTag); state != nil && state.failedSites.Load() != nil {\n\t\t\tstate.failedSites.Store(nil)\n\t\t}\n\t\tif _, counted := m.dialFailures.Load(outboundTag); counted {\n\t\t\tm.dialFailures.Delete(outboundTag)\n\t\t}\n\t\treturn\n\t}\n',
-                'func (m *OutboundMonitoring) ObserveDial(outboundTag string, destination string, err error) {\n\tif outboundTag == "" {\n\t\treturn\n\t}\n\tif err == nil {\n\t\tm.resetAccess.RLock()\n\t\tif state := m.getState(outboundTag); state != nil && canURLTest(state.outbound) && !state.answeredConn.Load() {\n\t\t\tstate.answeredConn.Store(true) // see asksAgain\n\t\t}\n\t\tm.resetAccess.RUnlock()\n\t}\n\tcheck := m.failureCheck.Load()\n\tif check == nil {\n\t\treturn\n\t}\n\tif err == nil {\n\t\tm.answered.add(destination)\n\t\tif m.answersOnlyPing(destination) {\n\t\t\treturn // no more than its URL test says\n\t\t}\n\t\tm.resetAccess.RLock()\n\t\tif state := m.getState(outboundTag); state != nil && canURLTest(state.outbound) {\n\t\t\tif state.failedSites.Load() != nil {\n\t\t\t\tstate.failedSites.Store(nil)\n\t\t\t}\n\t\t\tif _, counted := m.dialFailures.Load(outboundTag); counted {\n\t\t\t\tm.dialFailures.Delete(outboundTag)\n\t\t\t}\n\t\t}\n\t\tm.resetAccess.RUnlock()\n\t\treturn\n\t}\n',
-                monitoring_failure_check_go,
-            )
-            failure_check_text = replace_once(
-                failure_check_text,
-                "if state := m.getState(outboundTag); state != nil && state.outbound.Type() == C.TypeDirect {",
-                "if state := m.getState(outboundTag); state != nil && (state.outbound.Type() == C.TypeDirect || !canURLTest(state.outbound)) {",
-                monitoring_failure_check_go,
-            )
-            failure_check_text = replace_once(
-                failure_check_text,
-                '\tif m.Parked(outboundTag) || needProof && !comparable {\n\t\treturn\n\t}\n\tstate.mu.Lock()\n\tlast, fromCache := state.history, state.from_cache\n\tif state.tentative { // a staged test\'s early miss: the last result is the confirmed one\n\t\tlast, fromCache = state.confirmed, state.confirmed.IsFromCache\n\t}\n\tsince := time.Since(last.Time)\n\tswitch {\n\tcase !Worked(last.Delay, fromCache):\n\t\tstate.mu.Unlock()\n\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): its last result did not answer")\n\t\treturn\n\tcase state.testing:\n\t\tstate.mu.Unlock()\n\t\treturn // the running test tells\n\tcase time.Since(state.failureChecked) < check.minInterval:\n\t\tstate.mu.Unlock()\n\t\treturn\n\tcase since < check.minInterval && !needProof:\n\t\tif !comparable {\n\t\t\tstate.mu.Unlock()\n\t\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): tested ", since.Round(time.Second), " ago")\n\t\t\treturn\n\t\t}\n\t\tneedProof = true\n\t}\n\tstate.failureChecked = time.Now()\n\tif needProof {\n\t\tstate.mu.Unlock()\n',
-                '\tif !canURLTest(state.outbound) || m.Parked(outboundTag) || needProof && !comparable {\n\t\treturn\n\t}\n\tm.resetAccess.RLock()\n\tif current := m.getState(outboundTag); current != state || !canURLTest(state.outbound) {\n\t\tm.resetAccess.RUnlock()\n\t\treturn\n\t}\n\tstate.mu.Lock()\n\tlast, fromCache := state.history, state.from_cache\n\tif state.tentative { // a staged test\'s early miss: the last result is the confirmed one\n\t\tlast, fromCache = state.confirmed, state.confirmed.IsFromCache\n\t}\n\tsince := time.Since(last.Time)\n\tswitch {\n\tcase !Worked(last.Delay, fromCache):\n\t\tstate.mu.Unlock()\n\t\tm.resetAccess.RUnlock()\n\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): its last result did not answer")\n\t\treturn\n\tcase state.testing:\n\t\tstate.mu.Unlock()\n\t\tm.resetAccess.RUnlock()\n\t\treturn // the running test tells\n\tcase time.Since(state.failureChecked) < check.minInterval:\n\t\tstate.mu.Unlock()\n\t\tm.resetAccess.RUnlock()\n\t\treturn\n\tcase since < check.minInterval && !needProof:\n\t\tif !comparable {\n\t\t\tstate.mu.Unlock()\n\t\t\tm.resetAccess.RUnlock()\n\t\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): tested ", since.Round(time.Second), " ago")\n\t\t\treturn\n\t\t}\n\t\tneedProof = true\n\t}\n\tstate.failureChecked = time.Now()\n\tif needProof {\n\t\tstate.mu.Unlock()\n\t\tm.resetAccess.RUnlock()\n',
-                monitoring_failure_check_go,
-            )
-            failure_check_text = replace_once(
-                failure_check_text,
-                '\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tm.logger.Warn("MONITORING ", outboundTag, ": ", reason, ": unavailable for now, testing it")\n',
-                '\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tm.resetAccess.RUnlock()\n\tm.logger.Warn("MONITORING ", outboundTag, ": ", reason, ": unavailable for now, testing it")\n',
-                monitoring_failure_check_go,
-            )
-        else:
-            failure_check_text = replace_once(
-                failure_check_text,
-                "\tif err == nil {\n\t\tif _, counted := m.dialFailures.Load(outboundTag); counted {\n\t\t\tm.dialFailures.Delete(outboundTag)\n\t\t}\n\t\treturn\n\t}\n",
-                "\tif err == nil {\n\t\tm.resetAccess.RLock()\n\t\tif state := m.getState(outboundTag); state != nil && canURLTest(state.outbound) {\n\t\t\tif _, counted := m.dialFailures.Load(outboundTag); counted {\n\t\t\t\tm.dialFailures.Delete(outboundTag)\n\t\t\t}\n\t\t}\n\t\tm.resetAccess.RUnlock()\n\t\treturn\n\t}\n\tif state := m.getState(outboundTag); state != nil && !canURLTest(state.outbound) {\n\t\treturn\n\t}\n",
-                monitoring_failure_check_go,
-            )
-            failure_check_text = replace_once(
-                failure_check_text,
-                "\tif m.Parked(outboundTag) {\n\t\treturn\n\t}\n",
-                "\tif !canURLTest(state.outbound) || m.Parked(outboundTag) {\n\t\treturn\n\t}\n",
-                monitoring_failure_check_go,
-            )
+        failure_check_text = replace_once(
+            failure_check_text,
+            'func (m *OutboundMonitoring) ObserveDial(outboundTag string, destination string, err error) {\n'
+            "\tif err == nil {\n"
+            "\t\tif state := m.getState(outboundTag); state != nil {\n"
+            "\t\t\tif !state.answeredConn.Load() {\n"
+            "\t\t\t\tstate.answeredConn.Store(true) // see asksAgain\n"
+            "\t\t\t}\n"
+            "\t\t\tm.wayAnswered(state)\n"
+            "\t\t}\n"
+            "\t\tm.outageAnswered(outboundTag)\n"
+            "\t}\n"
+            "\tm.siteFailures.observe(outboundTag, destination, err, time.Now())\n"
+            "\tif err == nil && !m.answersOnlyPing(destination) {\n"
+            "\t\tif state := m.getState(outboundTag); state != nil {\n"
+            "\t\t\tstate.dropWaiting() // it works: no test for the failures before\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tcheck := m.failureCheck.Load()\n"
+            '\tif check == nil || outboundTag == "" {\n'
+            "\t\treturn\n"
+            "\t}\n"
+            "\tif err == nil {\n"
+            "\t\tm.answered.add(destination)\n"
+            "\t\tif m.answersOnlyPing(destination) {\n"
+            "\t\t\treturn // no more than its URL test says\n"
+            "\t\t}\n"
+            "\t\tif state := m.getState(outboundTag); state != nil && state.failedSites.Load() != nil {\n"
+            "\t\t\tstate.failedSites.Store(nil)\n"
+            "\t\t}\n"
+            "\t\tif _, counted := m.dialFailures.Load(outboundTag); counted {\n"
+            "\t\t\tm.dialFailures.Delete(outboundTag)\n"
+            "\t\t}\n"
+            "\t\treturn\n"
+            "\t}\n",
+            'func (m *OutboundMonitoring) ObserveDial(outboundTag string, destination string, err error) {\n'
+            '\tif outboundTag == "" {\n'
+            "\t\treturn\n"
+            "\t}\n"
+            "\tcheck := m.failureCheck.Load()\n"
+            "\tonlyPing := err == nil && m.answersOnlyPing(destination)\n"
+            "\tm.resetAccess.RLock()\n"
+            "\tstate := m.getState(outboundTag)\n"
+            "\tif state != nil && !canURLTest(state.outbound) {\n"
+            "\t\tm.resetAccess.RUnlock()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tif err == nil {\n"
+            "\t\tif state != nil && !state.answeredConn.Load() {\n"
+            "\t\t\tstate.answeredConn.Store(true) // see asksAgain\n"
+            "\t\t}\n"
+            "\t\tif check != nil && !onlyPing {\n"
+            "\t\t\tif state != nil && state.failedSites.Load() != nil {\n"
+            "\t\t\t\tstate.failedSites.Store(nil)\n"
+            "\t\t\t}\n"
+            "\t\t\tif _, counted := m.dialFailures.Load(outboundTag); counted {\n"
+            "\t\t\t\tm.dialFailures.Delete(outboundTag)\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\tm.resetAccess.RUnlock()\n"
+            "\tif err == nil {\n"
+            "\t\tif state != nil {\n"
+            "\t\t\tm.wayAnswered(state)\n"
+            "\t\t}\n"
+            "\t\tm.outageAnswered(outboundTag)\n"
+            "\t}\n"
+            "\tm.siteFailures.observe(outboundTag, destination, err, time.Now())\n"
+            "\tif err == nil && !onlyPing && state != nil {\n"
+            "\t\tstate.dropWaiting() // it works: no test for the failures before\n"
+            "\t}\n"
+            "\tif check == nil {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tif err == nil {\n"
+            "\t\tm.answered.add(destination)\n"
+            "\t\treturn\n"
+            "\t}\n",
+            monitoring_failure_check_go,
+        )
+        failure_check_text = replace_once(
+            failure_check_text,
+            "if state := m.getState(outboundTag); state != nil && state.outbound.Type() == C.TypeDirect {",
+            "if state := m.getState(outboundTag); state != nil && (state.outbound.Type() == C.TypeDirect || !canURLTest(state.outbound)) {",
+            monitoring_failure_check_go,
+        )
+        failure_check_text = replace_once(
+            failure_check_text,
+            "\tif m.Parked(outboundTag) || needProof && !comparable {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\tlast, fromCache := state.history, state.from_cache\n"
+            "\tif state.tentative { // a staged test's early miss: the last result is the confirmed one\n"
+            "\t\tlast, fromCache = state.confirmed, state.confirmed.IsFromCache\n"
+            "\t}\n"
+            "\tsince := time.Since(last.Time)\n"
+            "\tswitch {\n"
+            "\tcase !Worked(last.Delay, fromCache):\n"
+            "\t\tstate.mu.Unlock()\n"
+            '\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): its last result did not answer")\n'
+            "\t\treturn\n"
+            "\tcase state.testing:\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\treturn // the running test tells\n"
+            "\tcase time.Since(state.failureChecked) < check.minInterval:\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\treturn\n"
+            "\tcase since < check.minInterval && !needProof:\n"
+            "\t\tif !comparable {\n"
+            "\t\t\tstate.mu.Unlock()\n"
+            '\t\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): tested ", since.Round(time.Second), " ago")\n'
+            "\t\t\treturn\n"
+            "\t\t}\n"
+            "\t\tneedProof = true\n"
+            "\t}\n"
+            "\tstate.failureChecked = time.Now()\n"
+            "\tstate.mu.Unlock()\n",
+            "\tif !canURLTest(state.outbound) || m.Parked(outboundTag) || needProof && !comparable {\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tm.resetAccess.RLock()\n"
+            "\tif current := m.getState(outboundTag); current != state || !canURLTest(state.outbound) {\n"
+            "\t\tm.resetAccess.RUnlock()\n"
+            "\t\treturn\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\tlast, fromCache := state.history, state.from_cache\n"
+            "\tif state.tentative { // a staged test's early miss: the last result is the confirmed one\n"
+            "\t\tlast, fromCache = state.confirmed, state.confirmed.IsFromCache\n"
+            "\t}\n"
+            "\tsince := time.Since(last.Time)\n"
+            "\tswitch {\n"
+            "\tcase !Worked(last.Delay, fromCache):\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\tm.resetAccess.RUnlock()\n"
+            '\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): its last result did not answer")\n'
+            "\t\treturn\n"
+            "\tcase state.testing:\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\tm.resetAccess.RUnlock()\n"
+            "\t\treturn // the running test tells\n"
+            "\tcase time.Since(state.failureChecked) < check.minInterval:\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\tm.resetAccess.RUnlock()\n"
+            "\t\treturn\n"
+            "\tcase since < check.minInterval && !needProof:\n"
+            "\t\tif !comparable {\n"
+            "\t\t\tstate.mu.Unlock()\n"
+            "\t\t\tm.resetAccess.RUnlock()\n"
+            '\t\t\tm.logger.Debug("MONITORING ", outboundTag, ": not tested for its failures (", reason, "): tested ", since.Round(time.Second), " ago")\n'
+            "\t\t\treturn\n"
+            "\t\t}\n"
+            "\t\tneedProof = true\n"
+            "\t}\n"
+            "\tresetSeq := state.resetSeq\n"
+            "\texpected := state.outbound\n"
+            "\tstate.failureChecked = time.Now()\n"
+            "\tstate.mu.Unlock()\n"
+            "\tm.resetAccess.RUnlock()\n",
+            monitoring_failure_check_go,
+        )
+        failure_check_text = replace_once(
+            failure_check_text,
+            "\ttask := &testTask{\n"
+            "\t\toutboundTag: outboundTag,\n"
+            "\t\tcycleID:     m.cycleSeq.Load(),\n"
+            "\t\tpriority:    true,\n"
+            '\t\treason:      "failure check: " + reason,\n'
+            "\t\tsites:       sites,\n"
+            "\t\tneedProof:   needProof,\n"
+            "\t}\n",
+            "\ttask := &testTask{\n"
+            "\t\tresetSeq:    resetSeq,\n"
+            "\t\thasResetSeq: true,\n"
+            "\t\texpected:    expected,\n"
+            "\t\toutboundTag: outboundTag,\n"
+            "\t\tcycleID:     m.cycleSeq.Load(),\n"
+            "\t\tpriority:    true,\n"
+            '\t\treason:      "failure check: " + reason,\n'
+            "\t\tsites:       sites,\n"
+            "\t\tneedProof:   needProof,\n"
+            "\t}\n",
+            monitoring_failure_check_go,
+        )
         monitoring_failure_check_go.write_text(failure_check_text)
 
 monitoring_server_ip_go = Path("common/monitoring/h_server_ipinfo.go")
@@ -774,20 +1138,51 @@ if monitoring_server_ip_go.is_file():
     if "func (m *OutboundMonitoring) learnServerIpInfoAt(" not in server_ip_text:
         server_ip_text = replace_once(
             server_ip_text,
-            'func (m *OutboundMonitoring) learnServerIpInfo(tag string, out *outboundState, exit *ipinfo.IpInfo) {\n\tif adapter.ServerAddress(m.outboundManager, tag) == "" {\n',
-            'func (m *OutboundMonitoring) learnServerIpInfo(tag string, out *outboundState, exit *ipinfo.IpInfo) {\n\tout.mu.Lock()\n\tseq := out.resetSeq\n\tout.mu.Unlock()\n\tm.learnServerIpInfoAt(tag, out, seq, exit)\n}\n\nfunc (m *OutboundMonitoring) learnServerIpInfoAt(tag string, out *outboundState, seq uint64, exit *ipinfo.IpInfo) {\n\tif !canURLTest(out.outbound) || adapter.ServerAddress(m.outboundManager, tag) == "" {\n',
+            'func (m *OutboundMonitoring) learnServerIpInfo(parent context.Context, tag string, out *outboundState, exit *ipinfo.IpInfo) {\n'
+            '\tif parent.Err() != nil || adapter.ServerAddress(m.outboundManager, tag) == "" {\n',
+            "func (m *OutboundMonitoring) learnServerIpInfo(parent context.Context, tag string, out *outboundState, exit *ipinfo.IpInfo) {\n"
+            "\tout.mu.Lock()\n"
+            "\tseq := out.resetSeq\n"
+            "\tout.mu.Unlock()\n"
+            "\tm.learnServerIpInfoAt(parent, tag, out, seq, exit)\n"
+            "}\n"
+            "\nfunc (m *OutboundMonitoring) learnServerIpInfoAt(parent context.Context, tag string, out *outboundState, seq uint64, exit *ipinfo.IpInfo) {\n"
+            '\tif parent.Err() != nil || !canURLTest(out.outbound) || adapter.ServerAddress(m.outboundManager, tag) == "" {\n',
             monitoring_server_ip_go,
         )
         server_ip_text = replace_once(
             server_ip_text,
-            "\t\tstate, registered := m.reg().outbounds[tag]\n\t\tif !registered || state.outbound != out.outbound {\n\t\t\treturn // removed or replaced meanwhile: the answer is about the old one's server\n\t\t}\n\t\tstate.mu.Lock()\n",
-            "\t\tm.resetAccess.RLock()\n\t\tresetLocked := true\n\t\tdefer func() {\n\t\t\tif resetLocked {\n\t\t\t\tm.resetAccess.RUnlock()\n\t\t\t}\n\t\t}()\n\t\tstate, registered := m.reg().outbounds[tag]\n\t\tif !registered || state.outbound != out.outbound || !canURLTest(state.outbound) {\n\t\t\treturn // removed or replaced meanwhile: the answer is about the old one's server\n\t\t}\n\t\tstate.mu.Lock()\n\t\tif state.resetSeq != seq {\n\t\t\tstate.mu.Unlock()\n\t\t\treturn\n\t\t}\n",
+            "\t\tstate, registered := m.reg().outbounds[tag]\n"
+            "\t\tif !registered || state.outbound != out.outbound {\n"
+            "\t\t\treturn // removed or replaced meanwhile: the answer is about the old one's server\n"
+            "\t\t}\n"
+            "\t\tstate.mu.Lock()\n"
+            "\t\tif parent.Err() != nil {\n"
+            "\t\t\tstate.mu.Unlock()\n"
+            "\t\t\treturn\n"
+            "\t\t}\n",
+            "\t\tm.resetAccess.RLock()\n"
+            "\t\tresetLocked := true\n"
+            "\t\tdefer func() {\n"
+            "\t\t\tif resetLocked {\n"
+            "\t\t\t\tm.resetAccess.RUnlock()\n"
+            "\t\t\t}\n"
+            "\t\t}()\n"
+            "\t\tstate, registered := m.reg().outbounds[tag]\n"
+            "\t\tif !registered || state.outbound != out.outbound || !canURLTest(state.outbound) {\n"
+            "\t\t\treturn // removed or replaced meanwhile: the answer is about the old one's server\n"
+            "\t\t}\n"
+            "\t\tstate.mu.Lock()\n"
+            "\t\tif parent.Err() != nil || state.resetSeq != seq {\n"
+            "\t\t\tstate.mu.Unlock()\n"
+            "\t\t\treturn\n"
+            "\t\t}\n",
             monitoring_server_ip_go,
         )
         server_ip_text = replace_once(
             server_ip_text,
-            "\t\tgroupTags := state.groupTags\n\t\tstate.mu.Unlock()\n\t\tm.cacheDirty.Store(true)\n",
-            "\t\tgroupTags := state.groupTags\n\t\tstate.mu.Unlock()\n\t\tresetLocked = false\n\t\tm.resetAccess.RUnlock()\n\t\tm.cacheDirty.Store(true)\n",
+            "\t\tgroupTags := state.groupTags\n\t\thistory := state.history\n\t\tstate.mu.Unlock()\n\t\tm.cacheDirty.Store(true)\n",
+            "\t\tgroupTags := state.groupTags\n\t\thistory := state.history\n\t\tstate.mu.Unlock()\n\t\tresetLocked = false\n\t\tm.resetAccess.RUnlock()\n\t\tm.cacheDirty.Store(true)\n",
             monitoring_server_ip_go,
         )
         monitoring_server_ip_go.write_text(server_ip_text)
@@ -804,8 +1199,8 @@ if monitoring_transfer_go.is_file():
         )
         transfer_text = replace_once(
             transfer_text,
-            "\t\t\tresults[i], took[i], through[i] = m.transferOf(tag, plan)\n",
-            "\t\t\tresults[i], took[i], through[i], seqs[i] = m.transferOfAt(tag, plan)\n",
+            "\t\t\tresults[i], took[i], busy, through[i] = m.transferOf(ctx, tag, plan)\n",
+            "\t\t\tresults[i], took[i], busy, through[i], seqs[i] = m.transferOfAt(ctx, tag, plan)\n",
             monitoring_transfer_go,
         )
         transfer_text = replace_once(
@@ -822,26 +1217,54 @@ if monitoring_transfer_go.is_file():
         )
         transfer_text = replace_once(
             transfer_text,
-            "func (m *OutboundMonitoring) transferOf(tag string, plan *transferPlan) (transferResult, time.Duration, adapter.Outbound) {\n\tstate := m.getState(tag)\n\tif state == nil {\n\t\treturn transferUnknown, 0, nil\n\t}\n",
-            "func (m *OutboundMonitoring) transferOf(tag string, plan *transferPlan) (transferResult, time.Duration, adapter.Outbound) {\n\tresult, took, through, _ := m.transferOfAt(tag, plan)\n\treturn result, took, through\n}\n\nfunc (m *OutboundMonitoring) transferOfAt(tag string, plan *transferPlan) (transferResult, time.Duration, adapter.Outbound, uint64) {\n\tstate := m.getState(tag)\n\tif state == nil || !canURLTest(state.outbound) {\n\t\treturn transferUnknown, 0, nil, 0\n\t}\n\tstate.mu.Lock()\n\tseq := state.resetSeq\n\tstate.mu.Unlock()\n\tisCurrent := func() bool {\n\t\tcurrent := m.getState(tag)\n\t\tif current == nil || current.outbound != state.outbound || m.ctx.Err() != nil || !canURLTest(current.outbound) {\n\t\t\treturn false\n\t\t}\n\t\tcurrent.mu.Lock()\n\t\tsame := current.resetSeq == seq\n\t\tcurrent.mu.Unlock()\n\t\treturn same\n\t}\n\tif !isCurrent() {\n\t\treturn transferUnknown, 0, nil, 0\n\t}\n",
+            "func (m *OutboundMonitoring) transferOf(parent context.Context, tag string, plan *transferPlan) (result transferResult, took time.Duration, busy time.Duration, through adapter.Outbound) {\n"
+            "\tstate := m.getState(tag)\n"
+            "\tif state == nil {\n"
+            "\t\treturn transferUnknown, 0, 0, nil\n"
+            "\t}\n",
+            "func (m *OutboundMonitoring) transferOf(parent context.Context, tag string, plan *transferPlan) (result transferResult, took time.Duration, busy time.Duration, through adapter.Outbound) {\n"
+            "\tresult, took, busy, through, _ = m.transferOfAt(parent, tag, plan)\n"
+            "\treturn result, took, busy, through\n"
+            "}\n"
+            "\nfunc (m *OutboundMonitoring) transferOfAt(parent context.Context, tag string, plan *transferPlan) (result transferResult, took time.Duration, busy time.Duration, through adapter.Outbound, seq uint64) {\n"
+            "\tstate := m.getState(tag)\n"
+            "\tif state == nil || !canURLTest(state.outbound) {\n"
+            "\t\treturn transferUnknown, 0, 0, nil, 0\n"
+            "\t}\n"
+            "\tstate.mu.Lock()\n"
+            "\tseq = state.resetSeq\n"
+            "\tstate.mu.Unlock()\n"
+            "\tisCurrent := func() bool {\n"
+            "\t\tcurrent := m.getState(tag)\n"
+            "\t\tif current == nil || current.outbound != state.outbound || m.ctx.Err() != nil || !canURLTest(current.outbound) {\n"
+            "\t\t\treturn false\n"
+            "\t\t}\n"
+            "\t\tcurrent.mu.Lock()\n"
+            "\t\tsame := current.resetSeq == seq\n"
+            "\t\tcurrent.mu.Unlock()\n"
+            "\t\treturn same\n"
+            "\t}\n"
+            "\tif !isCurrent() {\n"
+            "\t\treturn transferUnknown, 0, 0, nil, 0\n"
+            "\t}\n",
             monitoring_transfer_go,
         )
         transfer_text = replace_once(
             transfer_text,
-            "\tfor _, endpoint := range plan.endpoints {\n\t\tctx, cancel := context.WithTimeout(m.ctx, timeout)\n",
-            "\tfor _, endpoint := range plan.endpoints {\n\t\tif !isCurrent() {\n\t\t\treturn transferUnknown, 0, nil, 0\n\t\t}\n\t\tctx, cancel := context.WithTimeout(m.ctx, timeout)\n",
+            "\tfor _, endpoint := range plan.endpoints {\n\t\tctx, cancel := context.WithTimeout(parent, timeout)\n",
+            "\tfor _, endpoint := range plan.endpoints {\n\t\tif !isCurrent() {\n\t\t\treturn transferUnknown, 0, busy, nil, 0\n\t\t}\n\t\tctx, cancel := context.WithTimeout(parent, timeout)\n",
             monitoring_transfer_go,
         )
         transfer_text = replace_once(
             transfer_text,
-            '\t\tif err == nil {\n\t\t\tm.logger.Debug("outbound ", tag, ": transfer check at ", endpoint, " passed in ", took)\n\t\t\treturn transferPassed, took, state.outbound\n\t\t}\n',
-            '\t\tif err == nil {\n\t\t\tm.logger.Debug("outbound ", tag, ": transfer check at ", endpoint, " passed in ", took)\n\t\t\treturn transferPassed, took, state.outbound, seq\n\t\t}\n',
+            '\t\tif err == nil {\n\t\t\tm.logger.Debug("outbound ", tag, ": transfer check at ", endpoint, " passed in ", took)\n\t\t\treturn transferPassed, took, busy, state.outbound\n\t\t}\n',
+            '\t\tif err == nil {\n\t\t\tm.logger.Debug("outbound ", tag, ": transfer check at ", endpoint, " passed in ", took)\n\t\t\treturn transferPassed, took, busy, state.outbound, seq\n\t\t}\n',
             monitoring_transfer_go,
         )
         transfer_text = replace_once(
             transfer_text,
-            "\treturn result, 0, state.outbound\n}\n",
-            "\treturn result, 0, state.outbound, seq\n}\n",
+            "\treturn result, 0, busy, state.outbound\n}\n",
+            "\treturn result, 0, busy, state.outbound, seq\n}\n",
             monitoring_transfer_go,
         )
         transfer_text = replace_once(
@@ -852,8 +1275,8 @@ if monitoring_transfer_go.is_file():
         )
         transfer_text = replace_once(
             transfer_text,
-            "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tif transfer != nil && !*transfer {\n",
-            "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tresetLocked = false\n\tm.resetAccess.RUnlock()\n\tif transfer != nil && !*transfer {\n",
+            "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tif transfer != nil && !*transfer && (known == nil || *known) {\n",
+            "\tgroupTags := state.groupTags\n\tstate.mu.Unlock()\n\tresetLocked = false\n\tm.resetAccess.RUnlock()\n\tif transfer != nil && !*transfer && (known == nil || *known) {\n",
             monitoring_transfer_go,
         )
         monitoring_transfer_go.write_text(transfer_text)
@@ -876,11 +1299,23 @@ if monitoring_failure_proof_go.is_file():
         )
         failure_proof_text = replace_once(
             failure_proof_text,
-            'func (m *OutboundMonitoring) dropCheck(task *testTask, state *outboundState) {\n\tm.logger.Info("MONITORING ", task.outboundTag, ": failed its test, as the others did: the network\'s, kept")\n\tm.withCurrent(state, func(current *outboundState) {\n\t\tcurrent.mu.Lock()\n\t\tcurrent.priorityQueued = false\n\t\tif current.tentative { // the miss before its second test (missedOnce)\n\t\t\tcurrent.history = current.confirmed\n\t\t\tcurrent.history.IsFromCache = false\n\t\t\tcurrent.tentative = false\n\t\t}\n\t\tgroupTags := current.groupTags\n\t\tcurrent.mu.Unlock()\n\t\tm.emitGroupEvent(groupTags)\n\t})\n\tm.abandon(task, errNothingProved)\n}\n',
-            'func (m *OutboundMonitoring) dropCheck(task *testTask, state *outboundState) {\n\tif task.settled.Load() {\n\t\treturn\n\t}\n\tm.logger.Info("MONITORING ", task.outboundTag, ": failed its test, as the others did: the network\'s, kept")\n\tvar groupTags []string\n\tm.resetAccess.RLock()\n\tif current := m.getState(task.outboundTag); current != nil && current.outbound == state.outbound && canURLTest(current.outbound) {\n\t\tcurrent.mu.Lock()\n\t\tif !task.settled.Load() && task.resetSeq == current.resetSeq {\n\t\t\tcurrent.priorityQueued = false\n\t\t\tif current.tentative { // the miss before its second test (missedOnce)\n\t\t\t\tcurrent.history = current.confirmed\n\t\t\t\tcurrent.history.IsFromCache = false\n\t\t\t\tcurrent.tentative = false\n\t\t\t}\n\t\t\tgroupTags = current.groupTags\n\t\t}\n\t\tcurrent.mu.Unlock()\n\t}\n\tm.resetAccess.RUnlock()\n\tif len(groupTags) > 0 {\n\t\tm.emitGroupEvent(groupTags)\n\t}\n\tm.abandon(task, errNothingProved)\n}\n',
+            'func (m *OutboundMonitoring) dropCheck(task *testTask, state *outboundState) {\n\tm.logger.Info("MONITORING ", task.outboundTag, ": failed its test, as the others did: the network\'s, kept")\n\tm.withCurrent(state, func(current *outboundState) {\n\t\tcurrent.mu.Lock()\n\t\tcurrent.priorityQueued = false\n\t\tif current.tentative { // a notice is no result either\n\t\t\tcurrent.history = current.confirmed\n\t\t\tcurrent.history.IsFromCache = false\n\t\t\tcurrent.tentative = false\n\t\t}\n\t\tgroupTags := current.groupTags\n\t\tcurrent.mu.Unlock()\n\t\tm.emitGroupEvent(groupTags)\n\t})\n\tm.abandon(task, errNothingProved)\n}\n',
+            'func (m *OutboundMonitoring) dropCheck(task *testTask, state *outboundState) {\n\tif task.settled.Load() {\n\t\treturn\n\t}\n\tm.logger.Info("MONITORING ", task.outboundTag, ": failed its test, as the others did: the network\'s, kept")\n\tvar groupTags []string\n\tm.resetAccess.RLock()\n\tif current := m.getState(task.outboundTag); current != nil && current.outbound == state.outbound && canURLTest(current.outbound) {\n\t\tcurrent.mu.Lock()\n\t\tif !task.settled.Load() && task.resetSeq == current.resetSeq {\n\t\t\tcurrent.priorityQueued = false\n\t\t\tif current.tentative { // a notice is no result either\n\t\t\t\tcurrent.history = current.confirmed\n\t\t\t\tcurrent.history.IsFromCache = false\n\t\t\t\tcurrent.tentative = false\n\t\t\t}\n\t\t\tgroupTags = current.groupTags\n\t\t}\n\t\tcurrent.mu.Unlock()\n\t}\n\tm.resetAccess.RUnlock()\n\tif len(groupTags) > 0 {\n\t\tm.emitGroupEvent(groupTags)\n\t}\n\tm.abandon(task, errNothingProved)\n}\n',
             monitoring_failure_proof_go,
         )
         monitoring_failure_proof_go.write_text(failure_proof_text)
+
+monitoring_outage_go = Path("common/monitoring/h_outage.go")
+if monitoring_outage_go.is_file():
+    outage_text = monitoring_outage_go.read_text()
+    if "canURLTest(state.outbound)" not in outage_text:
+        outage_text = replace_once(
+            outage_text,
+            "\treturn !isGroup && state.outbound.Type() != C.TypeDirect\n",
+            "\treturn !isGroup && state.outbound.Type() != C.TypeDirect && canURLTest(state.outbound)\n",
+            monitoring_outage_go,
+        )
+        monitoring_outage_go.write_text(outage_text)
 
 outbound_monitoring_go = Path("common/monitoring/outbound_monitoring.go")
 if outbound_monitoring_go.is_file():
@@ -946,44 +1381,24 @@ if outbound_monitoring_go.is_file():
             "\t\t\tcurrent := m.getState(task.outboundTag)\n\t\t\tif current == nil || current.outbound != state.outbound || !canURLTest(current.outbound) {\n\t\t\t\tm.abandon(task, errNotRegistered)\n\t\t\t\treturn\n\t\t\t}\n\t\t\tif current != state {\n\t\t\t\tstate.mu.Lock()\n\t\t\t\tif task.resetSeq == state.resetSeq {\n\t\t\t\t\tstate.priorityQueued = false\n\t\t\t\t}\n\t\t\t\tstate.mu.Unlock()\n\t\t\t}\n\t\t\tcurrent.mu.Lock()\n\t\t\tif task.resetSeq != current.resetSeq {\n\t\t\t\tcurrent.mu.Unlock()\n\t\t\t\tm.abandon(task, errNotRegistered)\n\t\t\t\treturn\n\t\t\t}\n\t\t\ttask.waits++ //H\n\t\t\ttask.cycleID++\n\t\t\tcurrent.priorityQueued = false // H: the retry queues it again; left set, every URL test of it was dropped\n\t\t\tcurrent.mu.Unlock()\n",
             outbound_monitoring_go,
         )
-        if "pingOnly bool)" in monitoring_text:
-            monitoring_text = replace_once(
-                monitoring_text,
-                "delay, err := m.tester(m.ctx, task.outboundTag, interim, task.staged, worked, task.pingOnly)",
-                "delay, err := m.testerAt(state, task.resetSeq, true, m.ctx, task.outboundTag, interim, task.staged, worked, task.pingOnly)",
-                outbound_monitoring_go,
-            )
-            monitoring_text = replace_once(
-                monitoring_text,
-                "delay, err = m.tester(m.ctx, task.outboundTag, interim, task.staged, worked, task.pingOnly)",
-                "delay, err = m.testerAt(state, task.resetSeq, true, m.ctx, task.outboundTag, interim, task.staged, worked, task.pingOnly)",
-                outbound_monitoring_go,
-            )
-            monitoring_text = replace_once(
-                monitoring_text,
-                'func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool, pingOnly bool) (adapter.URLTestHistory, error) { //H: pingOnly\n\tout, ok := m.reg().outbounds[tag]\n\tif !ok {\n\t\treturn adapter.URLTestHistory{Delay: 0}, errors.New("outbound not registered")\n\t}\n',
-                'func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool, pingOnly bool) (adapter.URLTestHistory, error) { //H: pingOnly\n\treturn m.testerAt(nil, 0, false, parent, tag, interim, staged, worked, pingOnly)\n}\n\nfunc (m *OutboundMonitoring) testerAt(expected *outboundState, expectedSeq uint64, hasSeq bool, parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool, pingOnly bool) (adapter.URLTestHistory, error) {\n\tout, ok := m.reg().outbounds[tag]\n\tif !ok || !canURLTest(out.outbound) || (expected != nil && out.outbound != expected.outbound) {\n\t\treturn adapter.URLTestHistory{Delay: 0}, errors.New("outbound not registered")\n\t}\n\tout.mu.Lock()\n\tseq := expectedSeq\n\tif !hasSeq {\n\t\tseq = out.resetSeq\n\t\tif out.testing {\n\t\t\tseq = out.testResetSeq\n\t\t}\n\t}\n\tstale := out.resetSeq != seq\n\tout.mu.Unlock()\n\tif stale {\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n',
-                outbound_monitoring_go,
-            )
-        else:
-            monitoring_text = replace_once(
-                monitoring_text,
-                "delay, err := m.tester(m.ctx, task.outboundTag, interim, task.staged, worked)",
-                "delay, err := m.testerAt(state, task.resetSeq, true, m.ctx, task.outboundTag, interim, task.staged, worked)",
-                outbound_monitoring_go,
-            )
-            monitoring_text = replace_once(
-                monitoring_text,
-                "delay, err = m.tester(m.ctx, task.outboundTag, interim, task.staged, worked)",
-                "delay, err = m.testerAt(state, task.resetSeq, true, m.ctx, task.outboundTag, interim, task.staged, worked)",
-                outbound_monitoring_go,
-            )
-            monitoring_text = replace_once(
-                monitoring_text,
-                'func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool) (adapter.URLTestHistory, error) {\n\tout, ok := m.reg().outbounds[tag]\n\tif !ok {\n\t\treturn adapter.URLTestHistory{Delay: 0}, errors.New("outbound not registered")\n\t}\n',
-                'func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool) (adapter.URLTestHistory, error) {\n\treturn m.testerAt(nil, 0, false, parent, tag, interim, staged, worked)\n}\n\nfunc (m *OutboundMonitoring) testerAt(expected *outboundState, expectedSeq uint64, hasSeq bool, parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool) (adapter.URLTestHistory, error) {\n\tout, ok := m.reg().outbounds[tag]\n\tif !ok || !canURLTest(out.outbound) || (expected != nil && out.outbound != expected.outbound) {\n\t\treturn adapter.URLTestHistory{Delay: 0}, errors.New("outbound not registered")\n\t}\n\tout.mu.Lock()\n\tseq := expectedSeq\n\tif !hasSeq {\n\t\tseq = out.resetSeq\n\t\tif out.testing {\n\t\t\tseq = out.testResetSeq\n\t\t}\n\t}\n\tstale := out.resetSeq != seq\n\tout.mu.Unlock()\n\tif stale {\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n',
-                outbound_monitoring_go,
-            )
+        monitoring_text = replace_once(
+            monitoring_text,
+            "delay, err := m.tester(m.ctx, task.outboundTag, interim, task.staged, worked)",
+            "delay, err := m.testerAt(state, task.resetSeq, true, m.ctx, task.outboundTag, interim, task.staged, worked)",
+            outbound_monitoring_go,
+        )
+        monitoring_text = replace_once(
+            monitoring_text,
+            "delay, err = m.tester(m.ctx, task.outboundTag, interim, task.staged, worked)",
+            "delay, err = m.testerAt(state, task.resetSeq, true, m.ctx, task.outboundTag, interim, task.staged, worked)",
+            outbound_monitoring_go,
+        )
+        monitoring_text = replace_once(
+            monitoring_text,
+            'func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool) (adapter.URLTestHistory, error) {\n\tout, ok := m.reg().outbounds[tag]\n\tif !ok {\n\t\treturn adapter.URLTestHistory{Delay: 0}, errors.New("outbound not registered")\n\t}\n',
+            'func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool) (adapter.URLTestHistory, error) {\n\treturn m.testerAt(nil, 0, false, parent, tag, interim, staged, worked)\n}\n\nfunc (m *OutboundMonitoring) testerAt(expected *outboundState, expectedSeq uint64, hasSeq bool, parent context.Context, tag string, interim func(adapter.URLTestHistory, bool), staged bool, worked bool) (adapter.URLTestHistory, error) {\n\tout, ok := m.reg().outbounds[tag]\n\tif !ok || !canURLTest(out.outbound) || (expected != nil && out.outbound != expected.outbound) {\n\t\treturn adapter.URLTestHistory{Delay: 0}, errors.New("outbound not registered")\n\t}\n\tout.mu.Lock()\n\tseq := expectedSeq\n\tif !hasSeq {\n\t\tseq = out.resetSeq\n\t\tif out.testing {\n\t\t\tseq = out.testResetSeq\n\t\t}\n\t}\n\tstale := out.resetSeq != seq\n\tout.mu.Unlock()\n\tif stale {\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n',
+            outbound_monitoring_go,
+        )
         monitoring_text = replace_once(
             monitoring_text,
             "\tstate, ok := m.reg().outbounds[task.outboundTag]\n\tif !ok {\n\t\treturn false\n\t}\n\tstate.mu.Lock()\n\tdefer state.mu.Unlock()\n\n\tif task.priority {\n",
@@ -1010,8 +1425,71 @@ if outbound_monitoring_go.is_file():
         )
         monitoring_text = replace_once(
             monitoring_text,
-            "func (m *OutboundMonitoring) saveHistory() error {\n\tif m.cache == nil {\n\t\treturn nil\n\t}\n\thistory := &History{\n\t\tOutboundData: make(map[string]*adapter.URLTestHistory),\n\t}\n\tfor tag, state := range m.reg().outbounds {\n\t\tstate.mu.Lock()\n\t\th := state.history\n\t\tstate.mu.Unlock()\n\t\thistory.OutboundData[tag] = &h\n\t}\n\tcontent, err := json.Marshal(history)\n\tif err != nil {\n\t\tm.logger.Error(\"failed to marshal outbound monitoring history: \", err)\n\t\treturn err\n\t}\n\tm.cache.SaveBinary(\"outbound_monitoring_history\", &adapter.SavedBinary{\n\t\tLastUpdated: time.Now(),\n\t\tContent:     content,\n\t})\n\treturn nil\n}",
-            "func (m *OutboundMonitoring) saveHistory() error {\n\tif m.cache == nil {\n\t\treturn nil\n\t}\n\tm.saveAccess.Lock()\n\tdefer m.saveAccess.Unlock()\n\tfor {\n\t\tgen := m.resetGen.Load()\n\t\tm.cacheDirty.Store(false)\n\t\tm.resetAccess.RLock()\n\t\thistory := &History{\n\t\t\tOutboundData: make(map[string]*adapter.URLTestHistory),\n\t\t}\n\t\tfor tag, state := range m.reg().outbounds {\n\t\t\tif !canURLTest(state.outbound) {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tstate.mu.Lock()\n\t\t\th := state.history\n\t\t\tstate.mu.Unlock()\n\t\t\thistory.OutboundData[tag] = &h\n\t\t}\n\t\tm.resetAccess.RUnlock()\n\t\tcontent, err := json.Marshal(history)\n\t\tif err != nil {\n\t\t\tm.logger.Error(\"failed to marshal outbound monitoring history: \", err)\n\t\t\treturn err\n\t\t}\n\t\tm.cache.SaveBinary(\"outbound_monitoring_history\", &adapter.SavedBinary{\n\t\t\tLastUpdated: time.Now(),\n\t\t\tContent:     content,\n\t\t})\n\t\tif m.resetGen.Load() == gen {\n\t\t\treturn nil\n\t\t}\n\t}\n}",
+            "func (m *OutboundMonitoring) saveHistory() error {\n"
+            "\tif m.cache == nil {\n"
+            "\t\treturn nil\n"
+            "\t}\n"
+            "\thistory := &History{\n"
+            "\t\tOutboundData: make(map[string]*adapter.URLTestHistory),\n"
+            "\t}\n"
+            "\tfor tag, state := range m.reg().outbounds {\n"
+            "\t\tstate.mu.Lock()\n"
+            "\t\th := state.history\n"
+            "\t\tstate.mu.Unlock()\n"
+            "\t\thistory.OutboundData[tag] = &h\n"
+            "\t}\n"
+            "\thistory.OutboundData = savedResults(history.OutboundData) //H: of an encrypted profile, without its servers\n"
+            "\tm.remembered.putInto(history.OutboundData)                //H\n"
+            "\tcontent, err := json.Marshal(history)\n"
+            "\tif err != nil {\n"
+            '\t\tm.logger.Error("failed to marshal outbound monitoring history: ", err)\n'
+            "\t\treturn err\n"
+            "\t}\n"
+            '\tm.cache.SaveBinary("outbound_monitoring_history", &adapter.SavedBinary{\n'
+            "\t\tLastUpdated: time.Now(),\n"
+            "\t\tContent:     content,\n"
+            "\t})\n"
+            "\treturn nil\n"
+            "}",
+            "func (m *OutboundMonitoring) saveHistory() error {\n"
+            "\tif m.cache == nil {\n"
+            "\t\treturn nil\n"
+            "\t}\n"
+            "\tm.saveAccess.Lock()\n"
+            "\tdefer m.saveAccess.Unlock()\n"
+            "\tfor {\n"
+            "\t\tgen := m.resetGen.Load()\n"
+            "\t\tm.cacheDirty.Store(false)\n"
+            "\t\tm.resetAccess.RLock()\n"
+            "\t\thistory := &History{\n"
+            "\t\t\tOutboundData: make(map[string]*adapter.URLTestHistory),\n"
+            "\t\t}\n"
+            "\t\tfor tag, state := range m.reg().outbounds {\n"
+            "\t\t\tif !canURLTest(state.outbound) {\n"
+            "\t\t\t\tcontinue\n"
+            "\t\t\t}\n"
+            "\t\t\tstate.mu.Lock()\n"
+            "\t\t\th := state.history\n"
+            "\t\t\tstate.mu.Unlock()\n"
+            "\t\t\thistory.OutboundData[tag] = &h\n"
+            "\t\t}\n"
+            "\t\tm.resetAccess.RUnlock()\n"
+            "\t\thistory.OutboundData = savedResults(history.OutboundData) //H: of an encrypted profile, without its servers\n"
+            "\t\tm.remembered.putInto(history.OutboundData)                //H\n"
+            "\t\tcontent, err := json.Marshal(history)\n"
+            "\t\tif err != nil {\n"
+            '\t\t\tm.logger.Error("failed to marshal outbound monitoring history: ", err)\n'
+            "\t\t\treturn err\n"
+            "\t\t}\n"
+            '\t\tm.cache.SaveBinary("outbound_monitoring_history", &adapter.SavedBinary{\n'
+            "\t\t\tLastUpdated: time.Now(),\n"
+            "\t\t\tContent:     content,\n"
+            "\t\t})\n"
+            "\t\tif m.resetGen.Load() == gen {\n"
+            "\t\t\treturn nil\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}",
             outbound_monitoring_go,
         )
         monitoring_text = replace_once(
@@ -1022,8 +1500,10 @@ if outbound_monitoring_go.is_file():
         )
         monitoring_text = replace_once(
             monitoring_text,
-            "\tfor tag, his := range history.OutboundData {\n\t\tif state, ok := m.reg().outbounds[tag]; ok && his != nil {\n",
-            "\tfor tag, his := range history.OutboundData {\n\t\tif state, ok := m.reg().outbounds[tag]; ok && his != nil && canURLTest(state.outbound) {\n",
+            "\t\tif his := takeSaved(history.OutboundData, tag); his != nil { //H\n"
+            "\t\t\tif _, ok := m.reg().groups[tag]; ok {\n",
+            "\t\tif his := takeSaved(history.OutboundData, tag); his != nil { //H\n"
+            "\t\t\tif _, ok := m.reg().groups[tag]; ok || !canURLTest(state.outbound) {\n",
             outbound_monitoring_go,
         )
         if monitoring_failure_proof_go.is_file():
@@ -1039,59 +1519,29 @@ if outbound_monitoring_go.is_file():
                 "\tstate.enqueuedCycle = 0\n\tstate.invalid = outcome.err != nil\n\tif outcome.err != nil {\n\t\tstate.answeredConn.Store(false)\n\t}\n",
                 outbound_monitoring_go,
             )
-        v6_ipinfo_call = "m.learnIpInfo(tag, out, known.IpInfo == nil || known.IpInfoFromCache, release) //H"
-        v5_race_anchor = "\tif m.verifyIPv6 && (out.history.IPv6 == nil || out.history.IPv6FromCache) { //H: once per run, like the IP lookup\n\t\this.IPv6 = m.verifyIPv6Of(parent, out, m.urls[idx]) //H\n\t} //H\n\tif out.history.IpInfo == nil || out.history.IpInfoFromCache { //H: until looked up in this run\n\n\t\tctx, cancel2 := context.WithTimeout(parent, factor*m.urlTestTimeout) //H\n\t\tdefer cancel2()\n\n\t\tnewip, t, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound, m.ipInfoURL)\n\t\tif err == nil {\n\t\t\this.IpInfo = mergeIpInfo(out.history.IpInfo, newip)\n"
-        if v6_ipinfo_call in monitoring_text:
-            monitoring_text = replace_once(
-                monitoring_text,
-                "\tout.mu.Lock() //H: results of other tests of this outbound are stored meanwhile\n\tknown := out.history\n\tout.mu.Unlock()\n",
-                "\tcurrent := m.getState(tag)\n\tif current == nil || current.outbound != out.outbound || !canURLTest(current.outbound) {\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n\tcurrent.mu.Lock()\n\tif current.resetSeq != seq {\n\t\tcurrent.mu.Unlock()\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n\tknown := current.history\n\tcurrent.mu.Unlock()\n",
-                outbound_monitoring_go,
-            )
-            monitoring_text = replace_once(
-                monitoring_text,
-                v6_ipinfo_call,
-                "m.learnIpInfoAt(tag, out, seq, known.IpInfo == nil || known.IpInfoFromCache, release) //H",
-                outbound_monitoring_go,
-            )
-        elif v5_race_anchor in monitoring_text:
-            monitoring_text = replace_once(
-                monitoring_text,
-                v5_race_anchor,
-                "\tcurrent := m.getState(tag)\n\tif current == nil || current.outbound != out.outbound || !canURLTest(current.outbound) {\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n\tcurrent.mu.Lock()\n\tif current.resetSeq != seq {\n\t\tcurrent.mu.Unlock()\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n\tknown := current.history\n\tcurrent.mu.Unlock()\n\tif m.verifyIPv6 && (known.IPv6 == nil || known.IPv6FromCache) { //H: once per run, like the IP lookup\n\t\this.IPv6 = m.verifyIPv6Of(parent, out, m.urls[idx]) //H\n\t} //H\n\tif known.IpInfo == nil || known.IpInfoFromCache { //H: until looked up in this run\n\n\t\tctx, cancel2 := context.WithTimeout(parent, factor*m.urlTestTimeout) //H\n\t\tdefer cancel2()\n\n\t\tnewip, t, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound, m.ipInfoURL)\n\t\tif err == nil {\n\t\t\this.IpInfo = mergeIpInfo(known.IpInfo, newip)\n",
-                outbound_monitoring_go,
-            )
-        old_collect_anchor = "\tfor tag, state := range m.reg().outbounds {\n\t\tif _, ok := m.reg().groups[tag]; ok {\n\t\t\tcontinue\n\t\t}\n"
+        monitoring_text = replace_once(
+            monitoring_text,
+            "\tout.mu.Lock() //H: results of other tests of this outbound are stored meanwhile\n\tknown := out.history\n\tout.mu.Unlock()\n",
+            "\tcurrent := m.getState(tag)\n\tif current == nil || current.outbound != out.outbound || !canURLTest(current.outbound) {\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n\tcurrent.mu.Lock()\n\tif current.resetSeq != seq {\n\t\tcurrent.mu.Unlock()\n\t\treturn adapter.URLTestHistory{Delay: TimeoutDelay}, errNotRegistered\n\t}\n\tknown := current.history\n\tcurrent.mu.Unlock()\n",
+            outbound_monitoring_go,
+        )
+        monitoring_text = replace_once(
+            monitoring_text,
+            "m.learnIpInfo(tag, out, known.IpInfo == nil || known.IpInfoFromCache, release) //H",
+            "m.learnIpInfoAt(tag, out, seq, known.IpInfo == nil || known.IpInfoFromCache, release) //H",
+            outbound_monitoring_go,
+        )
         new_collect_anchor = "\t\tif _, ok := registry.groups[tag]; ok { //H\n\t\t\tcontinue\n\t\t}\n"
-        if old_collect_anchor in monitoring_text:
-            monitoring_text = replace_once(
-                monitoring_text,
-                old_collect_anchor,
-                old_collect_anchor + "\t\tif !canURLTest(state.outbound) {\n\t\t\tcontinue\n\t\t}\n",
-                outbound_monitoring_go,
-            )
-        elif new_collect_anchor in monitoring_text:
-            monitoring_text = replace_once(
-                monitoring_text,
-                new_collect_anchor,
-                new_collect_anchor + "\t\tif !canURLTest(state.outbound) {\n\t\t\tcontinue\n\t\t}\n",
-                outbound_monitoring_go,
-            )
-        else:
-            raise RuntimeError(f"Unexpected collectCycleTargets layout in {outbound_monitoring_go}")
-        v5_apply_store = "\tm.history.StoreURLTestHistory(outcome.outboundTag, &state.history)\n"
-        if v5_apply_store in monitoring_text:
-            monitoring_text = replace_once(
-                monitoring_text,
-                v5_apply_store,
-                "\tm.storeHistory(outcome.outboundTag, state.history)\n",
-                outbound_monitoring_go,
-            )
+        monitoring_text = replace_once(
+            monitoring_text,
+            new_collect_anchor,
+            new_collect_anchor + "\t\tif !canURLTest(state.outbound) {\n\t\t\tcontinue\n\t\t}\n",
+            outbound_monitoring_go,
+        )
         reset_failure_fields = ""
         reset_dial_failures = ""
         reset_ip_lookup = ""
         clear_removed_failures = ""
-        store_history_fn = ""
         if monitoring_exit_ip_go.is_file():
             reset_ip_lookup = "\tm.ipLookingUp.Delete(state.outbound)\n"
         if monitoring_failure_proof_go.is_file():
@@ -1105,18 +1555,6 @@ if outbound_monitoring_go.is_file():
         elif Path("common/monitoring/h_failure_check.go").is_file():
             reset_dial_failures = "\tm.dialFailures.Delete(outboundTag)\n"
             clear_removed_failures = "\t\tm.dialFailures.Delete(tag)\n"
-        if not Path("common/monitoring/h_store_history.go").is_file():
-            store_history_fn = (
-                "\nfunc (m *OutboundMonitoring) storeHistory(tag string, history adapter.URLTestHistory) {\n"
-                "\tif replacer, ok := m.history.(interface {\n"
-                "\t\tReplaceURLTestHistory(tag string, history adapter.URLTestHistory)\n"
-                "\t}); ok {\n"
-                "\t\treplacer.ReplaceURLTestHistory(tag, history)\n"
-                "\t\treturn\n"
-                "\t}\n"
-                "\tm.history.StoreURLTestHistory(tag, &history)\n"
-                "}\n"
-            )
         monitoring_text += (
             "\nfunc (state *outboundState) takeRunningTestLocked(old *outboundState) {\n"
             "\tif old.testing {\n"
@@ -1154,8 +1592,10 @@ if outbound_monitoring_go.is_file():
             "\tstate.confirmed = adapter.URLTestHistory{}\n"
             "\tstate.history = adapter.URLTestHistory{}\n"
             "\tstate.from_cache = false\n"
+            "\tstate.wayRetests = 0\n"
             + reset_failure_fields
             + "\tstate.mu.Unlock()\n"
+            "\tstate.dropWaiting()\n"
             + reset_ip_lookup
             + reset_dial_failures
             + "\tm.ipv6Access.Lock()\n"
@@ -1246,7 +1686,6 @@ if outbound_monitoring_go.is_file():
             "\t}\n"
             "\treturn true\n"
             "}\n"
-            + store_history_fn
         )
         outbound_monitoring_go.write_text(monitoring_text)
 
@@ -1397,16 +1836,6 @@ hiddify_tags = [
     "with_xdrive",
 ]
 
-build_libbox = Path("cmd/internal/build_libbox/main.go")
-if build_libbox.is_file():
-    text = build_libbox.read_text()
-    marker = 'notMemcTags = append(notMemcTags, "with_low_memory")'
-    if marker not in text:
-        raise RuntimeError(f"Expected marker not found in {build_libbox}")
-    tag_args = ", ".join(f'"{t}"' for t in hiddify_tags)
-    addition = f'\n\tsharedTags = append(sharedTags, {tag_args})'
-    build_libbox.write_text(text.replace(marker, marker + addition, 1))
-
 # Compare -hiddify-<semver> suffixes so SFW update checks distinguish fork releases sharing a base version
 badversion_go = Path("common/badversion/version.go")
 if badversion_go.is_file():
@@ -1530,36 +1959,37 @@ if badversion_go.is_file():
         badversion_go.write_text(badversion_text)
 
 ffi_json = Path("experimental/libbox/ffi.json")
-if ffi_json.is_file():
-    data = json.loads(ffi_json.read_text())
-    tags = data.setdefault("build", {}).setdefault("tags", [])
-    for tag in hiddify_tags:
-        if tag not in tags:
-            tags.append(tag)
-    # Hiddify exports Go-only helpers that sing-ffi cannot bind
-    excludes = data.setdefault("exclude", [])
-    hiddify_exports = [
-        "BaseContext",
-        "CheckConfigOptions",
-        "FromContext",
-        "OOMKillerOptions",
-        "OOMRecorderOptionsFor",
-        "SetMemoryLimit",
-        "WrapPlatformInterface",
-    ]
-    libbox_dir = ffi_json.parent
-    for go_file in [libbox_dir / "export.go", *sorted(libbox_dir.glob("h_*.go"))]:
-        if go_file.is_file() and not go_file.name.endswith("_test.go"):
-            hiddify_exports.extend(re.findall(r"^func\s+([A-Z][A-Za-z0-9_]*)\s*\(", go_file.read_text(), re.M))
-    for symbol in hiddify_exports:
-        if symbol not in excludes:
-            excludes.append(symbol)
-    if args.platform == "android":
-        # Skip android-legacy; this workflow only builds minSdk 24 otherRelease
-        data["platforms"] = [p for p in data.get("platforms", []) if p.get("id") != "android-legacy"]
-    elif args.platform == "windows":
-        # Limit C# packaging to win-x64 so sing-ffi builds natively with MinGW without Zig
-        for platform in data.get("platforms", []):
-            if platform.get("id") == "windows" or platform.get("type") == "csharp":
-                platform["targets"] = ["windows/amd64"]
-    ffi_json.write_text(json.dumps(data, indent=2) + "\n")
+if not ffi_json.is_file():
+    raise RuntimeError(f"Expected file not found: {ffi_json}")
+data = json.loads(ffi_json.read_text())
+tags = data.setdefault("build", {}).setdefault("tags", [])
+for tag in hiddify_tags:
+    if tag not in tags:
+        tags.append(tag)
+# Hiddify exports Go-only helpers that sing-ffi cannot bind
+excludes = data.setdefault("exclude", [])
+hiddify_exports = [
+    "BaseContext",
+    "CheckConfigOptions",
+    "FromContext",
+    "OOMKillerOptions",
+    "OOMRecorderOptionsFor",
+    "SetMemoryLimit",
+    "WrapPlatformInterface",
+]
+libbox_dir = ffi_json.parent
+for go_file in [libbox_dir / "export.go", *sorted(libbox_dir.glob("h_*.go"))]:
+    if go_file.is_file() and not go_file.name.endswith("_test.go"):
+        hiddify_exports.extend(re.findall(r"^func\s+([A-Z][A-Za-z0-9_]*)\s*\(", go_file.read_text(), re.M))
+for symbol in hiddify_exports:
+    if symbol not in excludes:
+        excludes.append(symbol)
+if args.platform == "android":
+    # Skip android-legacy; this workflow only builds minSdk 24 otherRelease
+    data["platforms"] = [p for p in data.get("platforms", []) if p.get("id") != "android-legacy"]
+elif args.platform == "windows":
+    # Limit C# packaging to win-x64 so sing-ffi builds natively with MinGW without Zig
+    for platform in data.get("platforms", []):
+        if platform.get("id") == "windows" or platform.get("type") == "csharp":
+            platform["targets"] = ["windows/amd64"]
+ffi_json.write_text(json.dumps(data, indent=2) + "\n")

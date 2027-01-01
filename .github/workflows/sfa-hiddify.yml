@@ -259,21 +259,14 @@ jobs:
           mkdir -p ../sing-box-for-android/app/libs
           python3 ../workspace/assets/hiddify-sing-box/patch_hiddify_sing_box.py --platform android
 
-          if [ -f experimental/libbox/ffi.json ]; then
-            kotlin_ver="$(sed -n -E 's/.*org\.jetbrains\.kotlin\.android"\)?[[:space:]]+version[[:space:]]+"([^"]+)".*/\1/p' ../sing-box-for-android/build.gradle.kts 2>/dev/null | head -n 1)"
-            kotlin_ver="${kotlin_ver:-2.4.10}"
-            curl -fsSL --retry 3 "https://github.com/JetBrains/kotlin/releases/download/v${kotlin_ver}/kotlin-compiler-${kotlin_ver}.zip" -o "$RUNNER_TEMP/kotlin.zip"
-            unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
-            rm -f "$RUNNER_TEMP/kotlin.zip"
-            export PATH="$RUNNER_TEMP/kotlinc/bin:$PATH"
-            export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
-            make lib_android TARGET=android/arm64 VERSION="${CORE_VERSION}" OUT=../sing-box-for-android/app/libs
-          else
-            make lib_install
-            gopath="$(go env GOPATH)"
-            export PATH="${PATH}:${gopath}/bin"
-            go run ./cmd/internal/build_libbox -target android -platform android/arm64
-          fi
+          kotlin_ver="$(sed -n -E 's/.*org\.jetbrains\.kotlin\.android"\)?[[:space:]]+version[[:space:]]+"([^"]+)".*/\1/p' ../sing-box-for-android/build.gradle.kts 2>/dev/null | head -n 1)"
+          kotlin_ver="${kotlin_ver:-2.4.10}"
+          curl -fsSL --retry 3 "https://github.com/JetBrains/kotlin/releases/download/v${kotlin_ver}/kotlin-compiler-${kotlin_ver}.zip" -o "$RUNNER_TEMP/kotlin.zip"
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/kotlin.zip"
+          export PATH="$RUNNER_TEMP/kotlinc/bin:$PATH"
+          export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
+          make lib_android TARGET=android/arm64 VERSION="${CORE_VERSION}" OUT=../sing-box-for-android/app/libs
 
           test -s ../sing-box-for-android/app/libs/libbox.aar
           if [ ! -s ../sing-box-for-android/app/libs/libbox-legacy.aar ]; then
