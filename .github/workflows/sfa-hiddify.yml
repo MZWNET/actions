@@ -25,9 +25,10 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           semver="${INPUT_VERSION#v}"
-          if [[ ! "$semver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$semver" == *..* ]]; then
-            echo "::error::Invalid version input (expected SemVer with optional leading v)"
+          if [[ ! "$semver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$ ]]; then
+            echo "::error::Invalid version input (expected strict SemVer with optional leading v)"
             exit 1
           fi
           tag="v${semver}"
@@ -54,9 +55,12 @@ jobs:
           repository: hiddify/hiddify-sing-box
           ref: ${{ steps.resolve.outputs.sing_box_rev }}
           path: hiddify-sing-box
-          submodules: recursive
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Fetch hiddify-sing-box submodules
+        working-directory: hiddify-sing-box
+        run: git submodule update --init --recursive --depth 1 --jobs 4
 
       - name: Resolve upstream sing-box base version
         id: core_version
@@ -115,112 +119,20 @@ jobs:
         env:
           CORE_BASE_VERSION: ${{ steps.core_version.outputs.core_base_version }}
         run: |
-          sfa_rev="$(python3 - <<'PY'
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-
-          core_base_version = os.environ["CORE_BASE_VERSION"]
-          text = Path("../hiddify-sing-box/experimental/libbox/platform.go").read_text()
-          match = re.search(r"type PlatformInterface interface \{(.*?)\n\}", text, re.S)
-          if not match:
-              raise RuntimeError("PlatformInterface interface not found")
-          go_methods = {m.lower() for m in re.findall(r"^\s*([A-Za-z0-9_]+)\s*\(", match.group(1), re.M)}
-          # Hiddify adds SystemCertificates on top of upstream SFA; stripped before building libbox.aar
-          go_methods.discard("systemcertificates")
-          has_ffi = Path("../hiddify-sing-box/experimental/libbox/ffi.json").is_file()
-          has_redirect_packet_fd = "RedirectPacketFileDescriptor(" in text
-          taildrop_go = Path("../hiddify-sing-box/experimental/libbox/command_types_taildrop.go")
-          has_pull_taildrop = taildrop_go.is_file() and "ReadChunk(" in taildrop_go.read_text()
-
-          ignore_overrides = {
-              "onstartcommand",
-              "onbind",
-              "ondestroy",
-              "onrevoke",
-              "onneighbortableupdated",
-          }
-          files = [
-              "app/src/main/java/io/nekohasekai/sfa/bg/PlatformInterfaceWrapper.kt",
-              "app/src/main/java/io/nekohasekai/sfa/bg/VPNService.kt",
-              "app/src/main/java/io/nekohasekai/sfa/bg/ProxyService.kt",
-          ]
-          taildrop_path = "app/src/main/java/io/nekohasekai/sfa/compose/screen/tools/TaildropSendManager.kt"
-
-          cat_file = subprocess.Popen(
-              ["git", "cat-file", "--batch"],
-              stdin=subprocess.PIPE,
-              stdout=subprocess.PIPE,
-          )
-
-          def git_show(rev: str, path: str):
-              cat_file.stdin.write(f"{rev}:{path}\n".encode())
-              cat_file.stdin.flush()
-              parts = cat_file.stdout.readline().decode().split()
-              if len(parts) != 3:
-                  return None
-              body = cat_file.stdout.read(int(parts[2]) + 1)
-              if parts[1] != "blob":
-                  return None
-              return body[:-1].decode("utf-8")
-
-          revs = subprocess.check_output(["git", "rev-list", "HEAD"], text=True).splitlines()
-          fallback_rev = None
-          exact_version_rev = None
-          try:
-              for rev in revs:
-                  contents = []
-                  for path in files:
-                      content = git_show(rev, path)
-                      if content is None:
-                          break
-                      contents.append(content)
-                  if len(contents) != len(files):
-                      if fallback_rev is not None:
-                          break
-                      continue
-                  wrapper_kt, *_ = contents
-                  uses_ffi = "InterfaceUpdateListenerRef" in wrapper_kt
-                  sfa_methods = {
-                      m.lower()
-                      for m in re.findall(r"^    override fun ([A-Za-z0-9_]+)\s*\(", "\n".join(contents), re.M)
-                  } - ignore_overrides
-                  if uses_ffi != has_ffi or sfa_methods != go_methods:
-                      if fallback_rev is not None:
-                          break
-                      continue
-                  if ("redirectPacketFileDescriptor(" in wrapper_kt) != has_redirect_packet_fd:
-                      continue
-                  taildrop_kt = git_show(rev, taildrop_path)
-                  if taildrop_kt is not None and ("fun readChunk(" in taildrop_kt) != has_pull_taildrop:
-                      continue
-                  if fallback_rev is None:
-                      fallback_rev = rev
-                  ver_props = git_show(rev, "version.properties") or ""
-                  rev_version = ""
-                  for line in ver_props.splitlines():
-                      if line.startswith("VERSION_NAME="):
-                          rev_version = line.split("=", 1)[1].strip().removeprefix("v")
-                          break
-                  if rev_version == core_base_version:
-                      # Post-release commits keep VERSION_NAME until the next bump, so keep walking to the oldest match
-                      exact_version_rev = rev
-                  elif exact_version_rev is not None:
-                      break
-          finally:
-              cat_file.stdin.close()
-              cat_file.wait()
-
-          matched_rev = exact_version_rev or fallback_rev
-          if not matched_rev:
-              raise RuntimeError(f"No compatible sing-box-for-android revision found (has_ffi={has_ffi}, methods={sorted(go_methods)})")
-          print(matched_rev)
-          PY
-          )"
+          set -euo pipefail
+          sfa_rev="$(python3 ../workspace/assets/hiddify-sing-box/prepare_sfa.py select-rev)"
           echo "Selected SFA revision: ${sfa_rev}"
           git checkout --detach "$sfa_rev"
           git submodule update --init --recursive
+
+      - name: Prepare SFA
+        id: sfa
+        working-directory: sing-box-for-android
+        env:
+          REPO: ${{ github.repository }}
+          SEMVER: ${{ steps.resolve.outputs.semver }}
+          CORE_BASE_VERSION: ${{ steps.core_version.outputs.core_base_version }}
+        run: python3 ../workspace/assets/hiddify-sing-box/prepare_sfa.py prepare
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -368,94 +280,15 @@ jobs:
           rm -f "$RUNNER_TEMP/WriteSigningProps.java"
 
       - name: Build Signed arm64-v8a APK
-        id: apk
         working-directory: sing-box-for-android
-        env:
-          SEMVER: ${{ steps.resolve.outputs.semver }}
-          CORE_BASE_VERSION: ${{ steps.core_version.outputs.core_base_version }}
         run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          semver = os.environ["SEMVER"]
-          core_base_version = os.environ["CORE_BASE_VERSION"]
-          stage_order = {"dev": 0, "alpha": 1, "beta": 2, "rc": 3}
-          semver_re = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(dev|alpha|beta|rc)\.(\d+))?$")
-
-          def semver_key(ver: str):
-              match = semver_re.match(ver)
-              if not match:
-                  raise RuntimeError(f"Unsupported version format: {ver}")
-              major, minor, patch, stage, num = match.groups()
-              if not stage:
-                  return (int(major), int(minor), int(patch), 1, 0, 0)
-              return (int(major), int(minor), int(patch), 0, stage_order[stage], int(num))
-
-          ver_path = Path("version.properties")
-          sfa_version = ""
-          app_version = ""
-          ver_lines = []
-          for line in ver_path.read_text().splitlines():
-              if line.startswith("VERSION_NAME="):
-                  sfa_version = line.split("=", 1)[1].strip().removeprefix("v")
-                  # Upstream rebases dev onto main and drops prior prerelease bump commits
-                  if semver_key(sfa_version) < semver_key(core_base_version):
-                      sfa_version = core_base_version
-                  app_version = f"{sfa_version}-hiddify-{semver}"
-                  ver_lines.append(f"VERSION_NAME={app_version}")
-              else:
-                  ver_lines.append(line)
-          if not sfa_version:
-              raise RuntimeError(f"VERSION_NAME not found in {ver_path}")
-          ver_path.write_text("\n".join(ver_lines) + "\n")
-
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as github_output:
-              github_output.write(f"sfa_version={sfa_version}\napp_version={app_version}\n")
-
-          kts = Path("app/build.gradle.kts")
-          gradle_file = kts if kts.is_file() else Path("app/build.gradle")
-          text = gradle_file.read_text()
-          text = re.sub(r"\bisUniversalApk\s*=\s*true\b", "isUniversalApk = false", text)
-          text = re.sub(r"\buniversalApk\s+true\b", "universalApk false", text)
-          text = text.replace(
-              'include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")',
-              'include("arm64-v8a")',
-          )
-          text = text.replace(
-              'include "armeabi-v7a", "arm64-v8a", "x86", "x86_64"',
-              'include "arm64-v8a"',
-          )
-          gradle_file.write_text(text)
-
-          # Opt out of Android 16+ predictive back dispatch so NavHost keeps horizontal slide transitions
-          manifest_file = Path("app/src/main/AndroidManifest.xml")
-          manifest_text = manifest_file.read_text()
-          if "android:enableOnBackInvokedCallback" not in manifest_text:
-              manifest_text = re.sub(
-                  r"(<application\b)",
-                  r'\1\n        android:enableOnBackInvokedCallback="false"',
-                  manifest_text,
-                  count=1,
-              )
-              manifest_text = re.sub(
-                  r'(<application\b[^>]*?\btools:targetApi=)"31"',
-                  r'\1"33"',
-                  manifest_text,
-                  count=1,
-                  flags=re.S,
-              )
-          if 'android:enableOnBackInvokedCallback="false"' not in manifest_text:
-              raise RuntimeError(f"Failed to set enableOnBackInvokedCallback in {manifest_file}")
-          manifest_file.write_text(manifest_text)
-          PY
+          test -s SFA-version-metadata.json
           ./gradlew --no-daemon :app:assembleOtherRelease
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: SFA-v${{ steps.apk.outputs.app_version }}
+          name: SFA-v${{ steps.sfa.outputs.app_version }}
           compression-level: 0
           path: sing-box-for-android/app/build/outputs/apk/other/release/*.apk
 
@@ -469,11 +302,13 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: sfa-v${{ steps.apk.outputs.app_version }}
-          name: sing-box for Android (v${{ steps.apk.outputs.app_version }})
+          tag_name: sfa-v${{ steps.sfa.outputs.app_version }}
+          name: sing-box for Android (v${{ steps.sfa.outputs.app_version }})
+          prerelease: ${{ contains(steps.resolve.outputs.semver, '-') }}
           body: |
-            Signed `arm64-v8a` build of [sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) (${{ steps.apk.outputs.sfa_version }}) and standalone `android/arm64` `sing-box` binary (${{ steps.core_version.outputs.core_version }}), built from [hiddify-sing-box](https://github.com/hiddify/hiddify-sing-box) (${{ steps.resolve.outputs.semver }}).
+            Signed `arm64-v8a` build of [sing-box-for-android](https://github.com/SagerNet/sing-box-for-android) (${{ steps.sfa.outputs.sfa_version }}) and standalone `android/arm64` `sing-box` binary (${{ steps.core_version.outputs.core_version }}), built from [hiddify-sing-box](https://github.com/hiddify/hiddify-sing-box) (${{ steps.resolve.outputs.semver }}).
           files: |
             sing-box-for-android/app/build/outputs/apk/other/release/*.apk
+            sing-box-for-android/SFA-version-metadata.json
             hiddify-sing-box/dist/sing-box-${{ steps.core_version.outputs.core_version }}-android-arm64.tar.gz
           fail_on_unmatched_files: true
