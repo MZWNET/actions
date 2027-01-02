@@ -191,7 +191,11 @@ jobs:
       - name: Apply Migrations
         run: |
           if [ -n "$UNICI_LIBSQL_URL" ]; then
-            node src/cli/index.ts migrate
+            if [ -f packages/cli/src/index.ts ]; then
+              node packages/cli/src/index.ts migrate
+            else
+              node src/cli/index.ts migrate
+            fi
           else
             pnpm exec cf d1 migrations apply "$UNICI_D1_DATABASE_ID"
           fi
@@ -247,7 +251,7 @@ jobs:
           fi
 
           set +e
-          NO_COLOR=1 pnpm exec cf deploy --force --secrets-file "$SECRETS_FILE" > "$DEPLOY_LOG" 2>&1
+          NO_COLOR=1 pnpm exec cf deploy --prebuilt --force --secrets-file "$SECRETS_FILE" > "$DEPLOY_LOG" 2>&1
           DEPLOY_EXIT_CODE=$?
           rm -f "$SECRETS_FILE"
           set -e
